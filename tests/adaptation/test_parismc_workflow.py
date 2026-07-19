@@ -79,6 +79,16 @@ class TestParisMCWorkflow(BlackJAXTest):
             + budget.num_mcmc_chains * budget.num_mcmc_steps,
         )
 
+    def test_density_diverse_tempered_seeds_retain_separated_regions(self):
+        particles = jnp.array([[0.10, 0.10], [0.11, 0.10], [0.12, 0.11], [0.80, 0.80]])
+        logdensities = jnp.array([4.0, 3.0, 2.0, 1.0])
+
+        indices = parismc_workflow._density_diverse_seed_indices(
+            particles, logdensities, n_seed=2, radius=0.15
+        )
+
+        self.assertEqual(set(map(int, indices)), {0, 3})
+
     def test_configuration_validation(self):
         config = _small_config()
         invalid = parismc_workflow.ParisMCWorkflowConfig(

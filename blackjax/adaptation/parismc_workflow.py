@@ -81,6 +81,9 @@ class TemperedInitializationConfig:
         Relative ESS used to select the next temperature.
     step_size
         HMC leapfrog step size on the unit cube.
+    seed_diversity_radius
+        Minimum Euclidean separation used for the first density-ordered seed
+        pass. Remaining slots are then filled in density order.
     """
 
     num_particles: int = 512
@@ -89,6 +92,7 @@ class TemperedInitializationConfig:
     max_tempering_steps: int = 60
     target_ess: float = 0.8
     step_size: float = 0.03
+    seed_diversity_radius: float = 0.15
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +344,8 @@ def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
         raise ValueError("n_seed must be positive")
     if config.tempered.num_particles < config.n_seed:
         raise ValueError("tempered num_particles must be at least n_seed")
+    if config.tempered.seed_diversity_radius < 0.0:
+        raise ValueError("seed_diversity_radius must be non-negative")
     if config.merge_warmup_steps < 0:
         raise ValueError("merge_warmup_steps must be non-negative")
     if config.merge_interval < 1:
@@ -427,6 +433,46 @@ def _bounded_reseed(
     return seed_points, seed_logdensities, seed_covariances, num_new_seeds
 
 
+def _density_diverse_seed_indices(
+    particles: Array,
+    logdensities: Array,
+    n_seed: int,
+    radius: float,
+) -> Array:
+    """Select separated high-density particles, then fill by density rank."""
+    particle_array = np.asarray(particles)
+    logdensity_array = np.asarray(logdensities)
+    ranked = np.argsort(
+        np.where(np.isfinite(logdensity_array), logdensity_array, -np.inf)
+    )[::-1]
+    selected: list[int] = []
+    selected_set: set[int] = set()
+    for index in ranked:
+        if len(selected) >= n_seed:
+            break
+        if not np.isfinite(logdensity_array[index]):
+            continue
+        if (
+            not selected
+            or np.min(
+                np.linalg.norm(
+                    particle_array[np.asarray(selected)] - particle_array[index], axis=1
+                )
+            )
+            >= radius
+        ):
+            selected.append(int(index))
+            selected_set.add(int(index))
+    for index in ranked:
+        if len(selected) >= n_seed:
+            break
+        if int(index) not in selected_set and np.isfinite(logdensity_array[index]):
+            selected.append(int(index))
+    if len(selected) != n_seed:
+        raise RuntimeError(f"only {len(selected)} finite tempered seeds were available")
+    return jnp.asarray(selected)
+
+
 def tempered_initialization(
     rng_key: PRNGKey,
     logdensity_fn: LogDensity,
@@ -495,9 +541,12 @@ def tempered_initialization(
 
     smc_particles = cast(Array, state.particles)
     logdensities = jax.vmap(logdensity_fn)(smc_particles)
-    finite = jnp.isfinite(logdensities)
-    ranked = jnp.argsort(jnp.where(finite, logdensities, -jnp.inf))[::-1]
-    seed_indices = ranked[:n_seed]
+    seed_indices = _density_diverse_seed_indices(
+        smc_particles,
+        logdensities,
+        n_seed,
+        config.seed_diversity_radius,
+    )
     seed_points = smc_particles[seed_indices]
     seed_logdensities = logdensities[seed_indices]
 
