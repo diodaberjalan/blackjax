@@ -552,7 +552,7 @@ if original_10d_result is not None:
 
 #### Step 2d — Configure the TRD extension
 
-TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. Treat the values as one coherent, dimension-scaled policy. For 10D it uses `128 × dimension = 1280` tempered particles so separated regions are represented before ParisMC starts; 11,148 possible ParisMC iterations from the original repository's dimension scaling; `alpha=200` and a 2,000-point trail for stable local adaptation; a compact 1,100-point LHS because tempered SMC already performs global discovery; and Jensen--Shannon merging after a 10-step warmup. If the live-process count remains below 8 for 100 iterations, the workflow retains every surviving seed and adds 100 Latin-hypercube seeds inside their combined 5-sigma covariance box. The 25% evidence window responds faster after that adaptive initialization.
+TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. This original-repository target is substantially narrower than the broader paper-like benchmark target, so the demonstrated 10D configuration uses `256 × dimension = 2560` tempered particles. The fixed run key gives at least five initial ParisMC seeds to every known mode. Jensen--Shannon merging remains enabled, but its 1,000-step warmup prevents those separated seed groups from merging before the 200-step convergence check. If the live-process count remains below 8 for 100 iterations, the workflow retains every surviving seed and adds 100 Latin-hypercube seeds inside their combined 5-sigma covariance box.
 
 The finalizer settings also follow the latest benchmark. Explicit `None` values
 select the runtime ESS budget because its exact size depends on the observed
@@ -573,7 +573,7 @@ trd_10d_config = blackjax.parismc.TRDConfig(
     trail_size=2_000,
     lhs_num=1_100,
     merge_dist=0.5,
-    merge_warmup_steps=10,
+    merge_warmup_steps=1_000,
     merge_interval=1,
     evidence_fraction=0.25,
     merge_strategy="js",
@@ -586,7 +586,7 @@ trd_10d_config = blackjax.parismc.TRDConfig(
     reseed_num_new_seeds=100,
     reseed_sigma=5.0,
     tempered=blackjax.parismc.TRDTemperedConfig(
-        num_particles=1_280,  # 128 * 10 dimensions
+        num_particles=2_560,  # 256 * 10 for the original narrow 10D target
         num_mcmc_steps=2,
         num_integration_steps=8,
         max_tempering_steps=60,
@@ -629,7 +629,7 @@ Execute this cell to run the complete TRD workflow: tempered initialization, Par
 
 ```{code-cell}
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
-TRD_CACHE = Path("parismc_trd_js_bounded_reseed_essweighted_v7_10d.npz")
+TRD_CACHE = Path("parismc_trd_js_allmodes_essweighted_v8_10d.npz")
 trd_10d_result = None
 
 if RUN_TRD_10D:
@@ -669,6 +669,13 @@ if RUN_TRD_10D:
         reseed_count=workflow_result.info.reseed_count,
         reseed_iteration=workflow_result.info.reseed_iteration,
     )
+    trd_mode_masses = mode_masses(trd_10d_result)
+    discovered_modes = int(np.sum(trd_mode_masses > 0.01))
+    print(f"TRD modes above 1% posterior mass: {discovered_modes}/10")
+    if discovered_modes != 10:
+        raise RuntimeError(
+            "This run did not retain all ten modes; do not cache it as the tutorial result."
+        )
     np.savez_compressed(
         TRD_CACHE,
         samples=np.asarray(trd_10d_result.samples),
@@ -682,6 +689,7 @@ if RUN_TRD_10D:
         trd_acceptance_rate=float(trd_10d_result.trd_acceptance_rate),
         reseed_count=int(trd_10d_result.reseed_count),
         reseed_iteration=int(trd_10d_result.reseed_iteration),
+        mode_masses=trd_mode_masses,
     )
 elif TRD_CACHE.exists():
     cached = np.load(TRD_CACHE)
