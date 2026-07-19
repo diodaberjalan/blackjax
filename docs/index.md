@@ -104,6 +104,7 @@ marked *Sampling Book* are covered in depth at
 | `mgrad_gaussian` | Marginal latent Gaussian sampler | — | [API](autoapi/blackjax/mcmc/marginal_latent_gaussian/index) |
 | `elliptical_slice` | Elliptical slice sampling | — | [API](autoapi/blackjax/mcmc/elliptical_slice/index) |
 | `orbital_hmc` | Periodic orbital / periodic HMC | — | [API](autoapi/blackjax/mcmc/periodic_orbital/index) |
+| `parismc` | Parallel Adaptive Reweighting Importance Sampling | [Guide](examples/parismc.md) | [API](autoapi/blackjax/mcmc/parismc/index) |
 
 ## MCMC — MCLMC family
 
@@ -183,6 +184,8 @@ hidden:
 Quickstart <examples/quickstart.md>
 MCMC Diagnostics <examples/diagnostics.md>
 Speed-up Guide <examples/speed_up_guide.md>
+ParisMC algorithm <parismc.md>
+ParisMC example <examples/parismc.md>
 ```
 
 ```{toctree}
@@ -205,6 +208,7 @@ maxdepth: 2
 caption: HOW TO
 hidden:
 ---
+Select a ParisMC workflow mode?<parismc_modes.md>
 Sample with multiple chains?<examples/howto_sample_multiple_chains.md>
 Use custom gradients?<examples/howto_custom_gradients.md>
 Use non-JAX log-prob functions?<examples/howto_other_frameworks.md>

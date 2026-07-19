@@ -4,6 +4,7 @@ from typing import Callable
 
 from blackjax._version import __version__
 
+from .adaptation import parismc_workflow as _parismc_workflow
 from .adaptation.adjusted_mclmc_adaptation import adjusted_mclmc_find_L_and_step_size
 from .adaptation.chees_adaptation import chees_adaptation
 from .adaptation.low_rank_adaptation import window_adaptation_low_rank
@@ -27,6 +28,7 @@ from .mcmc import mala as _mala
 from .mcmc import marginal_latent_gaussian
 from .mcmc import mclmc as _mclmc
 from .mcmc import nuts as _nuts
+from .mcmc import parismc as _parismc
 from .mcmc import periodic_orbital, random_walk
 from .mcmc import rmhmc as _rmhmc
 from .mcmc.random_walk import additive_step_random_walk as _additive_step_random_walk
@@ -114,6 +116,30 @@ mala = generate_top_level_api_from(_mala)
 mgrad_gaussian = generate_top_level_api_from(marginal_latent_gaussian)
 laplace_hmc = generate_top_level_api_from(_laplace_hmc)
 orbital_hmc = generate_top_level_api_from(periodic_orbital)
+parismc = generate_top_level_api_from(_parismc)
+parismc.register_factory("available_modes", _parismc.available_modes)
+parismc.register_factory("mode_config", _parismc.mode_config)
+parismc.register_factory("weighted_samples", _parismc.weighted_samples)
+parismc.register_factory(
+    "original_corrected_config", _parismc.original_corrected_config
+)
+parismc.register_factory(
+    "original_recommended_config", _parismc.original_recommended_config
+)
+# Canonical tempered relaxed-defensive-IS workflow. Keeping this on the
+# ParisMC API makes production policy discoverable without importing benchmark
+# helpers or a separate adaptation module.
+parismc.register_factory("trd", _parismc_workflow.as_top_level_api)
+parismc.register_factory("trd_config", _parismc_workflow.trd_config)
+parismc.register_factory("trd_budget", _parismc_workflow.trd_budget)
+parismc.register_factory("trd_mcmc_steps", _parismc_workflow.trd_mcmc_steps)
+parismc.register_factory("TRDConfig", _parismc_workflow.ParisMCWorkflowConfig)
+parismc.register_factory(
+    "TRDTemperedConfig", _parismc_workflow.TemperedInitializationConfig
+)
+parismc.register_factory(
+    "TRDFinalizerConfig", _parismc_workflow.RelaxedDefensiveISConfig
+)
 
 additive_step_random_walk = GenerateSamplingAPI(
     _additive_step_random_walk, random_walk.init, random_walk.build_additive_step
@@ -245,6 +271,7 @@ __all__ = [
     "adjusted_mclmc",
     "adjusted_mclmc_dynamic",
     "orbital_hmc",
+    "parismc",
     "mgrad_gaussian",
     "rmh",
     "irmh",

@@ -67,6 +67,8 @@ platforms = [
 exclude = [
     "tests",
     "tests.*",
+    "benchmarks",
+    "benchmarks.*",
 ]
 
 [tool.setuptools_scm]

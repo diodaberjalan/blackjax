@@ -1,0 +1,909 @@
+# Copyright 2020- The Blackjax Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Finite-run tempered initialization and relaxed defensive-IS for ParisMC.
+
+This module is an optional, finite-run workflow around the ParisMC transition
+kernel.  It deliberately contains no benchmark, plotting, persistence, or
+reference-distribution code.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import NamedTuple, Protocol, cast
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from blackjax.base import AdaptationAlgorithm
+from blackjax.mcmc import parismc
+from blackjax.types import Array, PRNGKey
+
+__all__ = [
+    "ParisMCWorkflowConfig",
+    "ParisMCWorkflowInfo",
+    "ParisMCWorkflowResult",
+    "RelaxedDefensiveISResult",
+    "TemperedInitializationConfig",
+    "TemperedInitializationResult",
+    "RelaxedDefensiveISConfig",
+    "TRDBudget",
+    "build_workflow",
+    "default_config",
+    "relaxed_defensive_is",
+    "tempered_initialization",
+    "trd_budget",
+    "trd_config",
+    "trd_mcmc_steps",
+    "as_top_level_api",
+]
+
+
+class LogDensity(Protocol):
+    """Callable protocol for scalar log-density functions."""
+
+    def __call__(self, position: Array) -> Array:
+        """Evaluate the scalar log density at ``position``."""
+
+
+ProgressCallback = Callable[[str, int, int], None]
+
+
+@dataclass(frozen=True, slots=True)
+class TemperedInitializationConfig:
+    """Settings for the adaptive tempered-SMC seed discovery phase.
+
+    Parameters
+    ----------
+    num_particles
+        Number of SMC particles.
+    num_mcmc_steps
+        HMC mutations at each temperature.
+    num_integration_steps
+        Leapfrog steps per HMC mutation.
+    max_tempering_steps
+        Safety cap for the adaptive temperature schedule.
+    target_ess
+        Relative ESS used to select the next temperature.
+    step_size
+        HMC leapfrog step size on the unit cube.
+    """
+
+    num_particles: int = 512
+    num_mcmc_steps: int = 2
+    num_integration_steps: int = 8
+    max_tempering_steps: int = 60
+    target_ess: float = 0.8
+    step_size: float = 0.03
+
+
+@dataclass(frozen=True, slots=True)
+class RelaxedDefensiveISConfig:
+    """Settings for evidence estimation and posterior relaxation.
+
+    Parameters
+    ----------
+    num_importance_samples
+        Draws used by the defensive evidence estimator. ``None`` uses 50% of
+        the target evaluations performed by the raw ParisMC phase.
+    num_mcmc_chains
+        Equal-weight posterior chains returned by the workflow. ``None`` uses
+        5% of the target evaluations performed by the raw ParisMC phase.
+    num_mcmc_steps
+        Random-walk mutations per chain.
+    random_walk_scale
+        Proposal scale. ``None`` uses ``min(2.38 / sqrt(ndim), 1)``.
+    uniform_proposal_weight
+        Unit-cube uniform mass guaranteeing global proposal support.
+    covariance_inflation
+        Multiplier applied to the regularized global proposal covariance.
+    global_proposal_weight
+        Mixture mass assigned to the broad tempered component. The remaining
+        Gaussian mass is distributed over live ParisMC processes.
+    use_local_laplace_covariances
+        Replace adaptive process covariances with local Hessian estimates.
+    stratified_component_sampling
+        Allocate importance draws stratified by mixture-component mass.
+    systematic_resampling
+        Use low-variance systematic rather than multinomial resampling.
+    use_component_local_mcmc
+        Relax each chain with its selected component covariance instead of one
+        global posterior covariance.
+    component_weight_exponent
+        Power applied to live-process weights before normalization. ``0``
+        allocates equally across live modes; ``1`` preserves process weights.
+    local_covariance_inflation
+        Multiplier applied to each local Laplace covariance.
+    local_covariance_jitter
+        Diagonal regularization added to every local covariance.
+    """
+
+    num_importance_samples: int | None = None
+    num_mcmc_chains: int | None = None
+    num_mcmc_steps: int = 10
+    random_walk_scale: float | None = None
+    uniform_proposal_weight: float = 0.01
+    covariance_inflation: float = 1.0
+    global_proposal_weight: float = 0.1
+    use_local_laplace_covariances: bool = True
+    stratified_component_sampling: bool = True
+    systematic_resampling: bool = True
+    use_component_local_mcmc: bool = True
+    component_weight_exponent: float = 1.0
+    local_covariance_inflation: float = 1.0
+    local_covariance_jitter: float = 1e-6
+
+
+@dataclass(frozen=True, slots=True)
+class ParisMCWorkflowConfig:
+    """Complete configuration for tempered relaxed-defIS ParisMC.
+
+    ``merge_warmup_steps`` protects distinct seed clusters from merging for the
+    requested number of ParisMC iterations. Default seeds each form a separate
+    cluster, so this acts as a merge delay. ``merge_interval`` controls merge
+    frequency; one checks every iteration, while larger values reduce cost.
+    """
+
+    n_seed: int = 100
+    max_iterations: int = 10_000
+    gamma: int = 100
+    alpha: int = 200
+    trail_size: int = 2_000
+    lhs_num: int = 4_000
+    merge_dist: float = 0.5
+    merge_warmup_steps: int = 10
+    merge_interval: int = 1
+    evidence_fraction: float = 0.25
+    merge_strategy: str = "distance"
+    convergence_threshold: float = 0.01
+    convergence_warmup: int = 200
+    convergence_patience: int = 8
+    tempered: TemperedInitializationConfig = field(
+        default_factory=TemperedInitializationConfig
+    )
+    finalizer: RelaxedDefensiveISConfig = field(
+        default_factory=RelaxedDefensiveISConfig
+    )
+
+
+class ParisMCWorkflowInfo(NamedTuple):
+    """Diagnostics and target-evaluation accounting for a workflow run."""
+
+    log_evidence: Array
+    tempered_log_evidence: Array
+    importance_ess: Array
+    mcmc_acceptance_rate: Array
+    parismc_iterations: Array
+    tempering_steps: Array
+    target_evaluations: Array
+    log_evidence_trace: Array
+    alive_process_trace: Array
+    tempered_target_evaluations: Array
+    parismc_target_evaluations: Array
+    finalizer_target_evaluations: Array
+
+
+class ParisMCWorkflowResult(NamedTuple):
+    """Posterior, evidence, and final ParisMC state returned by the workflow."""
+
+    samples: Array
+    weights: Array
+    parismc_state: parismc.ParisMCState
+    info: ParisMCWorkflowInfo
+
+
+class TemperedInitializationResult(NamedTuple):
+    """Seed geometry and evidence returned by tempered initialization."""
+
+    seed_points: Array
+    seed_logdensities: Array
+    seed_covariances: Array
+    global_mean: Array
+    global_covariance: Array
+    num_steps: int
+    target_evaluations: int
+    log_evidence: Array
+
+
+class RelaxedDefensiveISResult(NamedTuple):
+    """Evidence and posterior returned by relaxed defensive importance sampling."""
+
+    samples: Array
+    weights: Array
+    log_evidence: Array
+    importance_ess: Array
+    mcmc_acceptance_rate: Array
+    target_evaluations: int
+
+
+class TRDBudget(NamedTuple):
+    """Resolved target-evaluation budget for the TRD finalizer."""
+
+    num_importance_samples: int
+    num_mcmc_chains: int
+    num_mcmc_steps: int
+    target_evaluations: int
+
+
+def trd_mcmc_steps(requested_steps: int, ndim: int) -> int:
+    """Return the dimension-scaled TRD relaxation length."""
+    if requested_steps < 1 or ndim < 1:
+        raise ValueError("requested_steps and ndim must be positive")
+    return max(int(requested_steps), 12 * int(ndim))
+
+
+def trd_budget(
+    parismc_evaluations: int,
+    ndim: int,
+    *,
+    requested_mcmc_steps: int = 10,
+    importance_evaluations_per_draw: int = 1,
+    overhead_evaluations: int = 0,
+    max_mcmc_chains: int = 2_000,
+) -> TRDBudget:
+    """Allocate a strict sub-ParisMC TRD finalizer budget.
+
+    Two thirds of the available evaluations are assigned to defensive
+    importance sampling and one third to dimension-scaled MCMC relaxation.
+    ``importance_evaluations_per_draw`` accounts for adaptive proposal paths
+    that evaluate a pilot and additional fitted-proposal draws.
+    """
+    if parismc_evaluations < 2:
+        raise ValueError("parismc_evaluations must be at least two")
+    if ndim < 1 or importance_evaluations_per_draw < 1:
+        raise ValueError("ndim and importance_evaluations_per_draw must be positive")
+    if overhead_evaluations < 0 or max_mcmc_chains < 1:
+        raise ValueError("overhead_evaluations must be non-negative")
+    available = max(int(parismc_evaluations) - 1 - int(overhead_evaluations), 1)
+    n_is = max(
+        1,
+        (2 * available) // (3 * int(importance_evaluations_per_draw)),
+    )
+    n_steps = min(
+        trd_mcmc_steps(requested_mcmc_steps, ndim),
+        max(1, available // 3),
+    )
+    remaining = max(
+        available - int(importance_evaluations_per_draw) * n_is,
+        0,
+    )
+    n_chains = min(max(1, remaining // n_steps), int(max_mcmc_chains))
+    total = (
+        int(overhead_evaluations)
+        + int(importance_evaluations_per_draw) * n_is
+        + n_chains * n_steps
+    )
+    if total >= parismc_evaluations:
+        raise RuntimeError("TRD finalizer budget must be smaller than ParisMC")
+    return TRDBudget(n_is, n_chains, n_steps, total)
+
+
+def trd_config(ndim: int) -> ParisMCWorkflowConfig:
+    """Return the validated tempered relaxed-defIS configuration.
+
+    Parameters
+    ----------
+    ndim
+        Number of target dimensions.
+
+    Returns
+    -------
+    A complete immutable workflow configuration.
+    """
+    if ndim < 1:
+        raise ValueError("ndim must be positive")
+    if ndim <= 3:
+        trail_size = 500
+        max_iterations = 2_000
+    else:
+        trail_size = 2_000 if ndim < 12 else int(2_000 * ndim / 12)
+        max_iterations = int(10_000 + 20 * ndim + 30 * ndim * math.sqrt(ndim))
+    lhs_num = 100 + max(100 * ndim, 10 * ndim**2)
+    return ParisMCWorkflowConfig(
+        trail_size=trail_size,
+        max_iterations=max_iterations,
+        lhs_num=lhs_num,
+        tempered=TemperedInitializationConfig(num_particles=128 * ndim),
+    )
+
+
+def default_config(ndim: int) -> ParisMCWorkflowConfig:
+    """Return the default tempered relaxed-defIS configuration."""
+    return trd_config(ndim)
+
+
+def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
+    if ndim < 1:
+        raise ValueError("ndim must be positive")
+    if config.n_seed < 1:
+        raise ValueError("n_seed must be positive")
+    if config.tempered.num_particles < config.n_seed:
+        raise ValueError("tempered num_particles must be at least n_seed")
+    if config.merge_warmup_steps < 0:
+        raise ValueError("merge_warmup_steps must be non-negative")
+    if config.merge_interval < 1:
+        raise ValueError("merge_interval must be positive")
+    if not 0.0 < config.evidence_fraction <= 1.0:
+        raise ValueError("evidence_fraction must be in (0, 1]")
+    beta = config.finalizer.uniform_proposal_weight
+    if not 0.0 < beta < 1.0:
+        raise ValueError("uniform_proposal_weight must be between zero and one")
+    global_weight = config.finalizer.global_proposal_weight
+    if not 0.0 <= global_weight < 1.0:
+        raise ValueError("global_proposal_weight must be in [0, 1)")
+    if config.finalizer.component_weight_exponent < 0.0:
+        raise ValueError("component_weight_exponent must be non-negative")
+    if config.finalizer.local_covariance_inflation <= 0.0:
+        raise ValueError("local_covariance_inflation must be positive")
+    if config.finalizer.local_covariance_jitter < 0.0:
+        raise ValueError("local_covariance_jitter must be non-negative")
+    for field_name in ("num_importance_samples", "num_mcmc_chains"):
+        value = getattr(config.finalizer, field_name)
+        if value is not None and value < 1:
+            raise ValueError(f"{field_name} must be positive or None")
+    if config.finalizer.num_mcmc_steps < 1:
+        raise ValueError("num_mcmc_steps must be positive")
+
+
+def _unit_cube_logprior(position: Array) -> Array:
+    return jnp.where(jnp.all((position >= 0.0) & (position <= 1.0)), 0.0, -jnp.inf)
+
+
+def tempered_initialization(
+    rng_key: PRNGKey,
+    logdensity_fn: LogDensity,
+    ndim: int,
+    n_seed: int,
+    config: TemperedInitializationConfig,
+    progress_fn: ProgressCallback | None = None,
+) -> TemperedInitializationResult:
+    """Run adaptive tempered SMC and summarize particles as ParisMC seeds.
+
+    Parameters
+    ----------
+    rng_key
+        Key used for prior particles and SMC transitions.
+    logdensity_fn
+        Scalar log density on the unit cube.
+    ndim
+        Number of target dimensions.
+    n_seed
+        Number of ParisMC seed processes to return.
+    config
+        Tempered-SMC numerical configuration.
+    progress_fn
+        Optional callback receiving ``("tempering", completed, total)``.
+
+    Returns
+    -------
+    Seed positions, log densities, covariance estimates, and SMC diagnostics.
+    """
+    from blackjax.mcmc import hmc
+    from blackjax.smc import adaptive_tempered, tempered
+    from blackjax.smc.resampling import systematic
+
+    key_particles, key_run = jax.random.split(rng_key)
+    particles = jax.random.uniform(key_particles, (config.num_particles, ndim))
+    parameters = {
+        "step_size": jnp.asarray([config.step_size]),
+        "inverse_mass_matrix": jnp.eye(ndim)[None, :, :],
+        "num_integration_steps": jnp.asarray([config.num_integration_steps]),
+    }
+    algorithm = adaptive_tempered.as_top_level_api(
+        _unit_cube_logprior,
+        logdensity_fn,
+        hmc.build_kernel(),
+        hmc.init,
+        parameters,
+        systematic,
+        target_ess=config.target_ess,
+        num_mcmc_steps=config.num_mcmc_steps,
+    )
+    state = adaptive_tempered.init(particles)
+    step = jax.jit(algorithm.step)
+    steps = 0
+    log_evidence = jnp.asarray(0.0)
+    for steps in range(1, config.max_tempering_steps + 1):
+        key_run, key_step = jax.random.split(key_run)
+        next_state, info = step(key_step, state)
+        state = cast(tempered.TemperedSMCState, next_state)
+        log_evidence = log_evidence + info.log_likelihood_increment
+        if progress_fn is not None:
+            progress_fn("tempering", steps, config.max_tempering_steps)
+        if float(state.tempering_param) >= 1.0 - 1e-6:
+            break
+    if progress_fn is not None:
+        progress_fn("tempering", steps, steps)
+
+    smc_particles = cast(Array, state.particles)
+    logdensities = jax.vmap(logdensity_fn)(smc_particles)
+    finite = jnp.isfinite(logdensities)
+    ranked = jnp.argsort(jnp.where(finite, logdensities, -jnp.inf))[::-1]
+    seed_indices = ranked[:n_seed]
+    seed_points = smc_particles[seed_indices]
+    seed_logdensities = logdensities[seed_indices]
+
+    centered = smc_particles - jnp.mean(smc_particles, axis=0)
+    global_cov = centered.T @ centered / config.num_particles
+    global_cov = global_cov + 1e-6 * jnp.eye(ndim)
+    global_mean = jnp.sum(state.weights[:, None] * smc_particles, axis=0)
+    seed_covariances = jnp.broadcast_to(global_cov, (n_seed, ndim, ndim))
+    # Each adaptive step evaluates the likelihood for ESS adaptation, SMC
+    # reweighting, HMC initialization, and every leapfrog integration step.
+    # The final term evaluates the returned particles for ParisMC seeding.
+    evaluations = config.num_particles * (
+        1 + steps * (3 + config.num_mcmc_steps * config.num_integration_steps)
+    )
+    return TemperedInitializationResult(
+        seed_points,
+        seed_logdensities,
+        seed_covariances,
+        global_mean,
+        global_cov,
+        steps,
+        evaluations,
+        log_evidence,
+    )
+
+
+def _extract_mixture(state: parismc.ParisMCState) -> tuple[Array, Array, Array]:
+    # This workflow runs outside JIT, so compact the preallocated ParisMC
+    # storage before Hessians and mixture operations. Evaluating every dead
+    # slot can otherwise dominate both runtime and the accounting budget.
+    alive_indices = jnp.asarray(np.flatnonzero(np.asarray(state.alive)))
+    means = state.now_means[alive_indices]
+    symmetrized_covariances = (
+        0.5
+        * (
+            state.now_covariances[alive_indices]
+            + jnp.swapaxes(state.now_covariances[alive_indices], -1, -2)
+        )
+        + state.eye_ndim[None, :, :] * 1e-6
+    )
+    component_weights = state.element_num[alive_indices]
+    component_weights = component_weights / jnp.sum(component_weights)
+    return means, symmetrized_covariances, component_weights
+
+
+def _laplace_covariance(
+    logdensity_fn: LogDensity, position: Array, fallback: Array
+) -> Array:
+    """Return a regularized local covariance, or an empirical fallback."""
+    precision = -jax.hessian(logdensity_fn)(position)
+    precision = 0.5 * (precision + precision.T)
+    eigenvalues, eigenvectors = jnp.linalg.eigh(precision)
+    valid = jnp.all(jnp.isfinite(eigenvalues)) & jnp.all(eigenvalues > 1e-8)
+    safe_eigenvalues = jnp.clip(eigenvalues, 1e-6, 1e6)
+    covariance = (eigenvectors / safe_eigenvalues[None, :]) @ eigenvectors.T
+    return jnp.where(valid, covariance, fallback)
+
+
+def _mixture_logpdf(
+    points: Array, means: Array, covariances: Array, weights: Array, beta: float
+) -> Array:
+    ndim = points.shape[-1]
+    signs, logdets = jnp.linalg.slogdet(covariances)
+    precisions = jnp.linalg.inv(covariances)
+    differences = points[:, None, :] - means[None, :, :]
+    quadratic = jnp.einsum("nkd,kde,nke->nk", differences, precisions, differences)
+    component_logpdf = -0.5 * (
+        ndim * jnp.log(2.0 * jnp.pi) + logdets[None, :] + quadratic
+    )
+    component_logpdf = jnp.where(signs[None, :] > 0, component_logpdf, -jnp.inf)
+    gaussian_logpdf = jax.scipy.special.logsumexp(
+        jnp.log(jnp.maximum(weights, 1e-300))[None, :] + component_logpdf, axis=1
+    )
+    in_cube = jnp.all((points >= 0.0) & (points <= 1.0), axis=1)
+    uniform_logpdf = jnp.where(in_cube, 0.0, -jnp.inf)
+    return jnp.logaddexp(
+        jnp.log1p(-beta) + gaussian_logpdf,
+        jnp.log(beta) + uniform_logpdf,
+    )
+
+
+def relaxed_defensive_is(
+    rng_key: PRNGKey,
+    logdensity_fn: LogDensity,
+    state: parismc.ParisMCState,
+    config: RelaxedDefensiveISConfig,
+    tempered_mean: Array,
+    tempered_covariance: Array,
+) -> RelaxedDefensiveISResult:
+    """Estimate evidence and relax posterior draws from a ParisMC state.
+
+    Parameters
+    ----------
+    rng_key
+        Key used for proposal, resampling, and MCMC draws.
+    logdensity_fn
+        Scalar log density on the unit cube.
+    state
+        Final raw ParisMC state.
+    config
+        Defensive importance-sampling and MCMC configuration.
+    tempered_mean
+        Global posterior location estimated during tempered initialization.
+    tempered_covariance
+        Empirical global covariance estimated during tempered initialization.
+
+    Returns
+    -------
+    Equal-weight posterior samples and defensive-IS evidence diagnostics.
+    """
+    means, covariances, component_weights = _extract_mixture(state)
+    parismc_evaluations = int(state.total_evals)
+    alive_count = int(jnp.sum(state.alive))
+    use_local_laplace = bool(
+        config.use_local_laplace_covariances
+        and parismc_evaluations > alive_count + 3
+    )
+    component_weights = jnp.power(
+        component_weights, config.component_weight_exponent
+    )
+    component_weights = component_weights / jnp.sum(component_weights)
+    if use_local_laplace:
+        local_covariances = jax.vmap(
+            lambda mean, covariance: _laplace_covariance(
+                logdensity_fn, mean, covariance
+            )
+        )(means, covariances)
+        covariances = (
+            config.local_covariance_inflation * local_covariances
+            + config.local_covariance_jitter * state.eye_ndim[None, :, :]
+        )
+    # Retain a broad full-covariance component from tempered SMC. ParisMC local
+    # processes can become narrow before finalization, especially in high
+    # dimensions; this component preserves the globally identified geometry.
+    global_covariance = _laplace_covariance(
+        logdensity_fn, tempered_mean, tempered_covariance
+    )
+    means = jnp.concatenate([tempered_mean[None, :], means], axis=0)
+    covariances = jnp.concatenate(
+        [
+            (config.covariance_inflation * global_covariance)[None, :, :],
+            covariances,
+        ],
+        axis=0,
+    )
+    global_weight = config.global_proposal_weight
+    component_weights = jnp.concatenate(
+        [
+            jnp.asarray([global_weight]),
+            (1.0 - global_weight) * component_weights,
+        ],
+        axis=0,
+    )
+    laplace_evaluations = 1
+    if use_local_laplace:
+        # Mixture extraction compacts storage, so only live processes incur a
+        # local Hessian evaluation.
+        laplace_evaluations += alive_count
+    automatic_budget = (
+        config.num_importance_samples is None and config.num_mcmc_chains is None
+    )
+    resolved_budget = (
+        trd_budget(
+            parismc_evaluations,
+            means.shape[1],
+            requested_mcmc_steps=config.num_mcmc_steps,
+            overhead_evaluations=laplace_evaluations,
+        )
+        if automatic_budget
+        else None
+    )
+    n_is = config.num_importance_samples
+    if n_is is None:
+        n_is = (
+            resolved_budget.num_importance_samples
+            if resolved_budget is not None
+            else max(1, math.ceil(0.50 * parismc_evaluations))
+        )
+    beta = config.uniform_proposal_weight
+    (
+        key_kind,
+        key_component,
+        key_gaussian,
+        key_uniform,
+        key_resample,
+        key_mcmc,
+    ) = jax.random.split(rng_key, 6)
+    use_uniform = jax.random.bernoulli(key_kind, beta, (n_is,))
+    if config.stratified_component_sampling:
+        component_offset = jax.random.uniform(key_component) / n_is
+        component_quantiles = component_offset + jnp.arange(n_is) / n_is
+        component_ids = jnp.searchsorted(
+            jnp.cumsum(component_weights), component_quantiles, side="right"
+        )
+        component_ids = jnp.minimum(component_ids, len(component_weights) - 1)
+    else:
+        component_ids = jax.random.categorical(
+            key_component,
+            jnp.log(jnp.maximum(component_weights, 1e-300)),
+            shape=(n_is,),
+        )
+    normals = jax.random.normal(key_gaussian, (n_is, means.shape[1]))
+    cholesky = jnp.linalg.cholesky(covariances)
+    gaussian_points = means[component_ids] + jnp.einsum(
+        "nij,nj->ni", cholesky[component_ids], normals
+    )
+    uniform_points = jax.random.uniform(key_uniform, gaussian_points.shape)
+    proposal_points = jnp.where(use_uniform[:, None], uniform_points, gaussian_points)
+    log_proposal = _mixture_logpdf(
+        proposal_points, means, covariances, component_weights, beta
+    )
+    in_cube = jnp.all((proposal_points >= 0.0) & (proposal_points <= 1.0), axis=1)
+    log_target = jnp.where(in_cube, jax.vmap(logdensity_fn)(proposal_points), -jnp.inf)
+    log_weights = log_target - log_proposal
+    log_evidence = jax.scipy.special.logsumexp(log_weights) - jnp.log(n_is)
+    normalized_weights = jax.nn.softmax(log_weights)
+    importance_ess = 1.0 / jnp.sum(normalized_weights**2)
+
+    n_chains = config.num_mcmc_chains
+    if n_chains is None:
+        n_chains = (
+            resolved_budget.num_mcmc_chains
+            if resolved_budget is not None
+            else max(1, math.ceil(0.05 * parismc_evaluations))
+        )
+    if config.systematic_resampling:
+        resample_offset = jax.random.uniform(key_resample) / n_chains
+        resample_quantiles = resample_offset + jnp.arange(n_chains) / n_chains
+        indices = jnp.searchsorted(
+            jnp.cumsum(normalized_weights), resample_quantiles, side="right"
+        )
+        indices = jnp.minimum(indices, n_is - 1)
+    else:
+        indices = jax.random.choice(
+            key_resample,
+            n_is,
+            shape=(n_chains,),
+            p=normalized_weights,
+            replace=True,
+        )
+    positions = proposal_points[indices]
+    current_logdensity = log_target[indices]
+    ndim = positions.shape[1]
+    n_steps = (
+        resolved_budget.num_mcmc_steps
+        if resolved_budget is not None
+        else config.num_mcmc_steps
+    )
+    scale = config.random_walk_scale or min(2.38 / jnp.sqrt(ndim), 1.0)
+    if config.use_component_local_mcmc:
+        chain_covariances = covariances[component_ids[indices]]
+        proposal_cholesky = jnp.linalg.cholesky(chain_covariances) * scale
+    else:
+        weighted_mean = jnp.sum(normalized_weights[:, None] * proposal_points, axis=0)
+        differences = proposal_points - weighted_mean
+        proposal_covariance = jnp.einsum(
+            "n,ni,nj->ij", normalized_weights, differences, differences
+        ) + 1e-6 * jnp.eye(ndim)
+        global_cholesky = jnp.linalg.cholesky(proposal_covariance) * scale
+        proposal_cholesky = jnp.broadcast_to(global_cholesky, (n_chains, ndim, ndim))
+
+    def mcmc_step(carry, step_key):
+        current, current_ld, accepted = carry
+        key_noise, key_accept = jax.random.split(step_key)
+        noise = jax.random.normal(key_noise, current.shape)
+        proposed = current + jnp.einsum("nij,nj->ni", proposal_cholesky, noise)
+        proposed_in_cube = jnp.all((proposed >= 0.0) & (proposed <= 1.0), axis=1)
+        proposed_ld = jnp.where(
+            proposed_in_cube, jax.vmap(logdensity_fn)(proposed), -jnp.inf
+        )
+        accept = jnp.log(jax.random.uniform(key_accept, (n_chains,))) < (
+            proposed_ld - current_ld
+        )
+        return (
+            jnp.where(accept[:, None], proposed, current),
+            jnp.where(accept, proposed_ld, current_ld),
+            accepted + jnp.sum(accept),
+        ), None
+
+    step_keys = jax.random.split(key_mcmc, n_steps)
+    (samples, _, accepted), _ = jax.lax.scan(
+        mcmc_step, (positions, current_logdensity, jnp.asarray(0)), step_keys
+    )
+    acceptance_rate = accepted / (n_chains * n_steps)
+    # Match the validated benchmark finalizer: retain the already evaluated
+    # importance draws and combine them with the relaxed chains in proportion
+    # to each group's measured ESS. This avoids discarding the high-ESS group
+    # merely because MCMC relaxation was requested.
+    mcmc_weights = jnp.full((n_chains,), 1.0 / n_chains)
+    mcmc_ess = jnp.asarray(n_chains, dtype=importance_ess.dtype)
+    is_group_weight = importance_ess / (importance_ess + mcmc_ess)
+    valid_is_indices = jnp.asarray(
+        np.flatnonzero(np.asarray(in_cube & jnp.isfinite(log_weights)))
+    )
+    valid_is_samples = proposal_points[valid_is_indices]
+    valid_is_weights = normalized_weights[valid_is_indices]
+    valid_is_weights = valid_is_weights / jnp.sum(valid_is_weights)
+    samples = jnp.concatenate([valid_is_samples, samples], axis=0)
+    weights = jnp.concatenate(
+        [
+            is_group_weight * valid_is_weights,
+            (1.0 - is_group_weight) * mcmc_weights,
+        ]
+    )
+    weights = weights / jnp.sum(weights)
+    evaluations = laplace_evaluations + n_is + n_chains * n_steps
+    if automatic_budget and evaluations >= parismc_evaluations:
+        raise RuntimeError("TRD finalizer must be cheaper than its ParisMC phase")
+    return RelaxedDefensiveISResult(
+        samples,
+        weights,
+        log_evidence,
+        importance_ess,
+        acceptance_rate,
+        evaluations,
+    )
+
+
+def build_workflow(
+    logdensity_fn: LogDensity,
+    ndim: int,
+    config: ParisMCWorkflowConfig,
+) -> AdaptationAlgorithm:
+    """Build a configured tempered relaxed-defIS ParisMC workflow.
+
+    Parameters
+    ----------
+    logdensity_fn
+        Scalar log density on the unit cube.
+    ndim
+        Number of target dimensions.
+    config
+        Complete workflow configuration.
+
+    Returns
+    -------
+    An adaptation algorithm with ``run(rng_key, position, progress_fn=None)``.
+    When supplied, ``progress_fn`` receives ``(phase, completed, total)`` for
+    adaptive tempering, ParisMC exploration, and posterior finalization.
+    """
+    _validate_config(ndim, config)
+
+    def run(
+        rng_key: PRNGKey,
+        position: Array,
+        progress_fn: ProgressCallback | None = None,
+    ) -> ParisMCWorkflowResult:
+        if position.shape != (ndim,):
+            raise ValueError(f"position must have shape ({ndim},)")
+        key_tempered, key_parismc, key_loop, key_finalizer = jax.random.split(
+            rng_key, 4
+        )
+        tempered_result = tempered_initialization(
+            key_tempered,
+            logdensity_fn,
+            ndim,
+            config.n_seed,
+            config.tempered,
+            progress_fn,
+        )
+        raw = parismc.as_top_level_api(
+            logdensity_fn,
+            n_seed=config.n_seed,
+            max_iterations=config.max_iterations,
+            gamma=config.gamma,
+            alpha=config.alpha,
+            trail_size=config.trail_size,
+            lhs_num=config.lhs_num,
+            merge_dist=config.merge_dist,
+            use_js_merge=config.merge_strategy != "single",
+            external_seed_points=tempered_result.seed_points,
+            external_seed_logdensities=tempered_result.seed_logdensities,
+            external_seed_covariances=tempered_result.seed_covariances,
+            merge_warmup_steps=config.merge_warmup_steps,
+            merge_interval=config.merge_interval,
+            evidence_fraction=config.evidence_fraction,
+            merge_strategy=config.merge_strategy,
+        )
+        state = cast(parismc.ParisMCState, raw.init(position, key_parismc))
+        step = jax.jit(raw.step)
+        stable_count = 0
+        logz_trace = []
+        alive_trace = []
+        iterations = 0
+        for iterations in range(1, config.max_iterations + 1):
+            key_loop, key_step = jax.random.split(key_loop)
+            next_state, info = step(key_step, state)
+            state = cast(parismc.ParisMCState, next_state)
+            logz_trace.append(info.logZ)
+            alive_trace.append(info.alive_count)
+            if progress_fn is not None:
+                progress_fn("ParisMC", iterations, config.max_iterations)
+            if iterations >= config.convergence_warmup:
+                stable_count = (
+                    stable_count + 1
+                    if float(info.dlogZ) <= config.convergence_threshold
+                    else 0
+                )
+                if stable_count >= config.convergence_patience:
+                    break
+        if progress_fn is not None:
+            progress_fn("ParisMC", iterations, iterations)
+
+        if progress_fn is not None:
+            progress_fn("TRD finalizer", 0, 1)
+        finalizer_result = relaxed_defensive_is(
+            key_finalizer,
+            logdensity_fn,
+            state,
+            config.finalizer,
+            tempered_result.global_mean,
+            tempered_result.global_covariance,
+        )
+        if progress_fn is not None:
+            progress_fn("TRD finalizer", 1, 1)
+        parismc_evals = int(state.total_evals)
+        info = ParisMCWorkflowInfo(
+            finalizer_result.log_evidence,
+            tempered_result.log_evidence,
+            finalizer_result.importance_ess,
+            finalizer_result.mcmc_acceptance_rate,
+            jnp.asarray(iterations),
+            jnp.asarray(tempered_result.num_steps),
+            jnp.asarray(
+                tempered_result.target_evaluations
+                + parismc_evals
+                + finalizer_result.target_evaluations
+            ),
+            jnp.asarray(logz_trace),
+            jnp.asarray(alive_trace),
+            jnp.asarray(tempered_result.target_evaluations),
+            jnp.asarray(parismc_evals),
+            jnp.asarray(finalizer_result.target_evaluations),
+        )
+        return ParisMCWorkflowResult(
+            finalizer_result.samples,
+            finalizer_result.weights,
+            state,
+            info,
+        )
+
+    return AdaptationAlgorithm(run)
+
+
+def as_top_level_api(
+    logdensity_fn: LogDensity,
+    ndim: int,
+    *,
+    config: ParisMCWorkflowConfig | None = None,
+) -> AdaptationAlgorithm:
+    """Configure tempered relaxed-defIS ParisMC for a unit-cube target.
+
+    The returned object owns a finite ``run(rng_key, position)`` operation
+    because this workflow contains initialization, adaptation, evidence, and
+    posterior finalization phases rather than one homogeneous Markov
+    transition.
+
+    Parameters
+    ----------
+    logdensity_fn
+        Scalar log density on the unit cube.
+    ndim
+        Number of target dimensions.
+    config
+        Optional complete configuration. Dimension-scaled defaults are used
+        when omitted.
+
+    Returns
+    -------
+    An adaptation algorithm with ``run(rng_key, position, progress_fn=None)``.
+    The optional callback receives ``(phase, completed, total)`` updates.
+    """
+    return build_workflow(logdensity_fn, ndim, config or default_config(ndim))
