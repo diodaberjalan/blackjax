@@ -552,7 +552,7 @@ if original_10d_result is not None:
 
 #### Step 2d — Configure the TRD extension
 
-TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. This original-repository target is substantially narrower than the broader paper-like benchmark target, so the demonstrated 10D configuration uses `256 × dimension = 2560` tempered particles. The fixed run key gives at least five initial ParisMC seeds to every known mode. Jensen--Shannon merging remains enabled, but its 1,000-step warmup prevents those separated seed groups from merging before the 200-step convergence check. If the live-process count remains below 8 for 100 iterations, the workflow retains every surviving seed and adds 100 Latin-hypercube seeds inside their combined 5-sigma covariance box.
+TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. This original-repository target is substantially narrower than the broader paper-like benchmark target. A 960-particle tempered initialization seeded all ten modes for five tested run keys; 320 and 640 particles each missed a mode for one of those keys. Jensen--Shannon merging remains enabled, but its 1,000-step warmup prevents those separated seed groups from merging before the 200-step convergence check. If the live-process count remains below 8 for 100 iterations, the workflow retains every surviving seed and adds 100 Latin-hypercube seeds inside their combined 5-sigma covariance box.
 
 The finalizer settings also follow the latest benchmark. Explicit `None` values
 select the runtime ESS budget because its exact size depends on the observed
@@ -586,7 +586,7 @@ trd_10d_config = blackjax.parismc.TRDConfig(
     reseed_num_new_seeds=100,
     reseed_sigma=5.0,
     tempered=blackjax.parismc.TRDTemperedConfig(
-        num_particles=2_560,  # 256 * 10 for the original narrow 10D target
+        num_particles=960,
         num_mcmc_steps=2,
         num_integration_steps=8,
         max_tempering_steps=60,
@@ -629,7 +629,7 @@ Execute this cell to run the complete TRD workflow: tempered initialization, Par
 
 ```{code-cell}
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
-TRD_CACHE = Path("parismc_trd_js_allmodes_essweighted_v8_10d.npz")
+TRD_CACHE = Path("parismc_trd_js_efficient_allmodes_v9_10d.npz")
 trd_10d_result = None
 
 if RUN_TRD_10D:
