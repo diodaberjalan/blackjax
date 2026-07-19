@@ -215,10 +215,15 @@ trd_config = blackjax.parismc.TRDConfig(
     merge_warmup_steps=10,
     merge_interval=1,
     evidence_fraction=0.25,
-    merge_strategy="distance",
+    merge_strategy="js",
     convergence_threshold=0.01,
     convergence_warmup=200,
     convergence_patience=8,
+    reseed_enabled=True,
+    reseed_live_threshold=8,
+    reseed_stability_iterations=100,
+    reseed_probe_samples=256,
+    reseed_top_seed_candidates=16,
     tempered=blackjax.parismc.TRDTemperedConfig(
         num_particles=128 * ndim,
         num_mcmc_steps=2,
@@ -547,7 +552,7 @@ if original_10d_result is not None:
 
 #### Step 2d — Configure the TRD extension
 
-TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. Treat the values as one coherent, dimension-scaled policy. For 10D it uses `128 × dimension = 1280` tempered particles so separated regions are represented before ParisMC starts; 11,148 possible ParisMC iterations from the original repository's dimension scaling; `alpha=200` and a 2,000-point trail for stable local adaptation; a compact 1,100-point LHS because tempered SMC already performs global discovery; and distance merging after a 10-step warmup so nearby processes combine without immediately erasing distinct modes. The 25% evidence window responds faster after that adaptive initialization.
+TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. Treat the values as one coherent, dimension-scaled policy. For 10D it uses `128 × dimension = 1280` tempered particles so separated regions are represented before ParisMC starts; 11,148 possible ParisMC iterations from the original repository's dimension scaling; `alpha=200` and a 2,000-point trail for stable local adaptation; a compact 1,100-point LHS because tempered SMC already performs global discovery; and Jensen--Shannon merging after a 10-step warmup. The seed-ESS reseed checks the best live Gaussian/covariance-scale proposal using 256 pilot draws and the top 16 live seeds if the live-process count remains below 8 for 100 iterations. The 25% evidence window responds faster after that adaptive initialization.
 
 The finalizer settings also follow the latest benchmark. Explicit `None` values
 select the runtime ESS budget because its exact size depends on the observed
@@ -571,10 +576,15 @@ trd_10d_config = blackjax.parismc.TRDConfig(
     merge_warmup_steps=10,
     merge_interval=1,
     evidence_fraction=0.25,
-    merge_strategy="distance",
+    merge_strategy="js",
     convergence_threshold=0.01,
     convergence_warmup=200,
     convergence_patience=8,
+    reseed_enabled=True,
+    reseed_live_threshold=8,
+    reseed_stability_iterations=100,
+    reseed_probe_samples=256,
+    reseed_top_seed_candidates=16,
     tempered=blackjax.parismc.TRDTemperedConfig(
         num_particles=1_280,  # 128 * 10 dimensions
         num_mcmc_steps=2,
@@ -619,7 +629,7 @@ Execute this cell to run the complete TRD workflow: tempered initialization, Par
 
 ```{code-cell}
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
-TRD_CACHE = Path("parismc_trd_latest_benchmark_essweighted_v5_10d.npz")
+TRD_CACHE = Path("parismc_trd_js_reseed_essweighted_v6_10d.npz")
 trd_10d_result = None
 
 if RUN_TRD_10D:
@@ -656,6 +666,8 @@ if RUN_TRD_10D:
         tempered_target_evaluations=workflow_result.info.tempered_target_evaluations,
         finalizer_target_evaluations=workflow_result.info.finalizer_target_evaluations,
         trd_acceptance_rate=workflow_result.info.mcmc_acceptance_rate,
+        reseed_count=workflow_result.info.reseed_count,
+        reseed_iteration=workflow_result.info.reseed_iteration,
     )
     np.savez_compressed(
         TRD_CACHE,
@@ -668,6 +680,8 @@ if RUN_TRD_10D:
         tempered_target_evaluations=int(trd_10d_result.tempered_target_evaluations),
         finalizer_target_evaluations=int(trd_10d_result.finalizer_target_evaluations),
         trd_acceptance_rate=float(trd_10d_result.trd_acceptance_rate),
+        reseed_count=int(trd_10d_result.reseed_count),
+        reseed_iteration=int(trd_10d_result.reseed_iteration),
     )
 elif TRD_CACHE.exists():
     cached = np.load(TRD_CACHE)

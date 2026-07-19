@@ -168,10 +168,15 @@ class ParisMCWorkflowConfig:
     merge_warmup_steps: int = 10
     merge_interval: int = 1
     evidence_fraction: float = 0.25
-    merge_strategy: str = "distance"
+    merge_strategy: str = "js"
     convergence_threshold: float = 0.01
     convergence_warmup: int = 200
     convergence_patience: int = 8
+    reseed_enabled: bool = True
+    reseed_live_threshold: int = 8
+    reseed_stability_iterations: int = 100
+    reseed_probe_samples: int = 256
+    reseed_top_seed_candidates: int = 16
     tempered: TemperedInitializationConfig = field(
         default_factory=TemperedInitializationConfig
     )
@@ -195,6 +200,8 @@ class ParisMCWorkflowInfo(NamedTuple):
     tempered_target_evaluations: Array
     parismc_target_evaluations: Array
     finalizer_target_evaluations: Array
+    reseed_count: Array
+    reseed_iteration: Array
 
 
 class ParisMCWorkflowResult(NamedTuple):
@@ -337,6 +344,16 @@ def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
         raise ValueError("merge_warmup_steps must be non-negative")
     if config.merge_interval < 1:
         raise ValueError("merge_interval must be positive")
+    if config.merge_strategy not in {"single", "distance", "js", "kl"}:
+        raise ValueError("merge_strategy must be single, distance, js, or kl")
+    if config.reseed_live_threshold < 1:
+        raise ValueError("reseed_live_threshold must be positive")
+    if config.reseed_stability_iterations < 1:
+        raise ValueError("reseed_stability_iterations must be positive")
+    if config.reseed_probe_samples < 10:
+        raise ValueError("reseed_probe_samples must be at least 10")
+    if config.reseed_top_seed_candidates < 1:
+        raise ValueError("reseed_top_seed_candidates must be positive")
     if not 0.0 < config.evidence_fraction <= 1.0:
         raise ValueError("evidence_fraction must be in (0, 1]")
     beta = config.finalizer.uniform_proposal_weight
@@ -361,6 +378,92 @@ def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
 
 def _unit_cube_logprior(position: Array) -> Array:
     return jnp.where(jnp.all((position >= 0.0) & (position <= 1.0)), 0.0, -jnp.inf)
+
+
+def _seed_ess_reseed(
+    rng_key: PRNGKey,
+    logdensity_fn: LogDensity,
+    state: parismc.ParisMCState,
+    n_seed: int,
+    probe_samples: int,
+    top_seed_candidates: int,
+) -> tuple[Array, Array, Array, int]:
+    """Reproduce the benchmark's single-Gaussian max-ESS seed repair."""
+    alive_indices = np.flatnonzero(np.asarray(state.alive))
+    if alive_indices.size == 0:
+        raise RuntimeError("seed-ESS reseeding requires at least one live process")
+    ranked = alive_indices[
+        np.argsort(np.asarray(state.max_logden)[alive_indices])[::-1]
+    ][:top_seed_candidates]
+    means = state.now_means[jnp.asarray(ranked)]
+    base_diagonals = jnp.maximum(
+        jnp.diagonal(state.now_covariances[jnp.asarray(ranked)], axis1=1, axis2=2),
+        1e-8,
+    )
+    multipliers = jnp.asarray([1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 0.3, 0.1, 0.03, 0.01])
+    candidate_means = jnp.repeat(means, len(multipliers), axis=0)
+    candidate_variances = (
+        jnp.repeat(base_diagonals, len(multipliers), axis=0)
+        * jnp.tile(multipliers, len(means))[:, None]
+    )
+    candidate_sigmas = jnp.sqrt(candidate_variances)
+    candidate_keys = jax.random.split(rng_key, len(candidate_means) + 1)
+
+    def sample_truncated(key, mean, sigma, count):
+        lower = jax.scipy.special.ndtr(-mean / sigma)
+        upper = jax.scipy.special.ndtr((1.0 - mean) / sigma)
+        uniform = jax.random.uniform(
+            key,
+            (count, state.ndim),
+            minval=1e-12,
+            maxval=1 - 1e-12,
+        )
+        probability = lower + uniform * jnp.maximum(upper - lower, 1e-12)
+        return jnp.clip(mean + sigma * jax.scipy.special.ndtri(probability), 0.0, 1.0)
+
+    def score(key, mean, sigma):
+        points = sample_truncated(key, mean, sigma, probe_samples)
+        log_target = jax.vmap(logdensity_fn)(points)
+        z = (points - mean) / sigma
+        log_gaussian = jnp.sum(
+            -0.5 * z**2
+            - jnp.log(sigma)
+            - 0.5 * jnp.log(2 * jnp.pi)
+            - jnp.log(
+                jnp.maximum(
+                    jax.scipy.special.ndtr((1.0 - mean) / sigma)
+                    - jax.scipy.special.ndtr(-mean / sigma),
+                    1e-300,
+                )
+            ),
+            axis=1,
+        )
+        log_proposal = jnp.logaddexp(jnp.log(0.99) + log_gaussian, jnp.log(0.01))
+        log_weights = log_target - log_proposal
+        valid_count = jnp.sum(jnp.isfinite(log_weights))
+        return jnp.where(
+            valid_count >= 10,
+            jnp.exp(
+                2 * jax.scipy.special.logsumexp(log_weights)
+                - jax.scipy.special.logsumexp(2 * log_weights)
+            ),
+            0.0,
+        )
+
+    ess = jax.vmap(score)(candidate_keys[:-1], candidate_means, candidate_sigmas)
+    best = int(jnp.argmax(ess))
+    best_mean = candidate_means[best]
+    best_variance = candidate_variances[best]
+    seed_points = sample_truncated(
+        candidate_keys[-1], best_mean, jnp.sqrt(best_variance), n_seed
+    )
+    seed_points = seed_points.at[0].set(jnp.clip(best_mean, 0.0, 1.0))
+    seed_logdensities = jax.vmap(logdensity_fn)(seed_points)
+    seed_covariances = jnp.broadcast_to(
+        jnp.diag(best_variance), (n_seed, state.ndim, state.ndim)
+    )
+    evaluations = len(candidate_means) * probe_samples + n_seed
+    return seed_points, seed_logdensities, seed_covariances, evaluations
 
 
 def tempered_initialization(
@@ -522,6 +625,7 @@ def relaxed_defensive_is(
     config: RelaxedDefensiveISConfig,
     tempered_mean: Array,
     tempered_covariance: Array,
+    parismc_evaluations_override: int | None = None,
 ) -> RelaxedDefensiveISResult:
     """Estimate evidence and relax posterior draws from a ParisMC state.
 
@@ -545,15 +649,16 @@ def relaxed_defensive_is(
     Equal-weight posterior samples and defensive-IS evidence diagnostics.
     """
     means, covariances, component_weights = _extract_mixture(state)
-    parismc_evaluations = int(state.total_evals)
+    parismc_evaluations = (
+        int(state.total_evals)
+        if parismc_evaluations_override is None
+        else int(parismc_evaluations_override)
+    )
     alive_count = int(jnp.sum(state.alive))
     use_local_laplace = bool(
-        config.use_local_laplace_covariances
-        and parismc_evaluations > alive_count + 3
+        config.use_local_laplace_covariances and parismc_evaluations > alive_count + 3
     )
-    component_weights = jnp.power(
-        component_weights, config.component_weight_exponent
-    )
+    component_weights = jnp.power(component_weights, config.component_weight_exponent)
     component_weights = component_weights / jnp.sum(component_weights)
     if use_local_laplace:
         local_covariances = jax.vmap(
@@ -794,23 +899,34 @@ def build_workflow(
             config.tempered,
             progress_fn,
         )
-        raw = parismc.as_top_level_api(
-            logdensity_fn,
-            n_seed=config.n_seed,
-            max_iterations=config.max_iterations,
-            gamma=config.gamma,
-            alpha=config.alpha,
-            trail_size=config.trail_size,
-            lhs_num=config.lhs_num,
-            merge_dist=config.merge_dist,
-            use_js_merge=config.merge_strategy != "single",
-            external_seed_points=tempered_result.seed_points,
-            external_seed_logdensities=tempered_result.seed_logdensities,
-            external_seed_covariances=tempered_result.seed_covariances,
-            merge_warmup_steps=config.merge_warmup_steps,
-            merge_interval=config.merge_interval,
-            evidence_fraction=config.evidence_fraction,
-            merge_strategy=config.merge_strategy,
+
+        def make_raw(seed_points, seed_logdensities, seed_covariances):
+            return parismc.as_top_level_api(
+                logdensity_fn,
+                n_seed=config.n_seed,
+                max_iterations=config.max_iterations,
+                gamma=config.gamma,
+                alpha=config.alpha,
+                trail_size=config.trail_size,
+                lhs_num=config.lhs_num,
+                merge_dist=config.merge_dist,
+                use_kl_merge=config.merge_strategy == "kl",
+                use_js_merge=config.merge_strategy == "js",
+                external_seed_points=seed_points,
+                external_seed_logdensities=seed_logdensities,
+                external_seed_covariances=seed_covariances,
+                merge_warmup_steps=config.merge_warmup_steps,
+                merge_interval=config.merge_interval,
+                evidence_fraction=config.evidence_fraction,
+                merge_strategy=(
+                    "single" if config.merge_strategy == "single" else "distance"
+                ),
+            )
+
+        raw = make_raw(
+            tempered_result.seed_points,
+            tempered_result.seed_logdensities,
+            tempered_result.seed_covariances,
         )
         state = cast(parismc.ParisMCState, raw.init(position, key_parismc))
         step = jax.jit(raw.step)
@@ -818,12 +934,43 @@ def build_workflow(
         logz_trace = []
         alive_trace = []
         iterations = 0
+        low_alive_count = 0
+        reseed_count = 0
+        reseed_iteration = -1
+        prior_parismc_evaluations = 0
         for iterations in range(1, config.max_iterations + 1):
             key_loop, key_step = jax.random.split(key_loop)
             next_state, info = step(key_step, state)
             state = cast(parismc.ParisMCState, next_state)
             logz_trace.append(info.logZ)
             alive_trace.append(info.alive_count)
+            alive_count = int(info.alive_count)
+            low_alive_count = (
+                low_alive_count + 1 if alive_count < config.reseed_live_threshold else 0
+            )
+            if (
+                config.reseed_enabled
+                and reseed_count == 0
+                and low_alive_count >= config.reseed_stability_iterations
+            ):
+                key_loop, key_reseed, key_reinit = jax.random.split(key_loop, 3)
+                seed_points, seed_lds, seed_covs, probe_evaluations = _seed_ess_reseed(
+                    key_reseed,
+                    logdensity_fn,
+                    state,
+                    config.n_seed,
+                    config.reseed_probe_samples,
+                    config.reseed_top_seed_candidates,
+                )
+                prior_parismc_evaluations += int(state.total_evals) + probe_evaluations
+                raw = make_raw(seed_points, seed_lds, seed_covs)
+                state = cast(parismc.ParisMCState, raw.init(position, key_reinit))
+                step = jax.jit(raw.step)
+                reseed_count = 1
+                reseed_iteration = iterations
+                low_alive_count = 0
+                stable_count = 0
+                continue
             if progress_fn is not None:
                 progress_fn("ParisMC", iterations, config.max_iterations)
             if iterations >= config.convergence_warmup:
@@ -839,6 +986,7 @@ def build_workflow(
 
         if progress_fn is not None:
             progress_fn("TRD finalizer", 0, 1)
+        parismc_evals = prior_parismc_evaluations + int(state.total_evals)
         finalizer_result = relaxed_defensive_is(
             key_finalizer,
             logdensity_fn,
@@ -846,10 +994,10 @@ def build_workflow(
             config.finalizer,
             tempered_result.global_mean,
             tempered_result.global_covariance,
+            parismc_evaluations_override=parismc_evals,
         )
         if progress_fn is not None:
             progress_fn("TRD finalizer", 1, 1)
-        parismc_evals = int(state.total_evals)
         info = ParisMCWorkflowInfo(
             finalizer_result.log_evidence,
             tempered_result.log_evidence,
@@ -867,6 +1015,8 @@ def build_workflow(
             jnp.asarray(tempered_result.target_evaluations),
             jnp.asarray(parismc_evals),
             jnp.asarray(finalizer_result.target_evaluations),
+            jnp.asarray(reseed_count),
+            jnp.asarray(reseed_iteration),
         )
         return ParisMCWorkflowResult(
             finalizer_result.samples,

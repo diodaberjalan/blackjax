@@ -53,6 +53,8 @@ class TestParisMCWorkflow(BlackJAXTest):
         self.assertIsNone(config.finalizer.num_importance_samples)
         self.assertIsNone(config.finalizer.num_mcmc_chains)
         self.assertEqual(config.finalizer.num_mcmc_steps, 10)
+        self.assertEqual(config.merge_strategy, "js")
+        self.assertTrue(config.reseed_enabled)
         self.assertIs(blackjax.parismc.trd_config, parismc_workflow.trd_config)
 
     def test_explicit_configuration_types_are_on_public_api(self):
@@ -206,6 +208,26 @@ class TestParisMCWorkflow(BlackJAXTest):
         )
 
         self.assertGreater(int(result.info.parismc_iterations), 0)
+
+    def test_benchmark_seed_ess_reseed_is_used(self):
+        config = replace(
+            _small_config(),
+            max_iterations=2,
+            reseed_live_threshold=5,
+            reseed_stability_iterations=1,
+            reseed_probe_samples=10,
+            reseed_top_seed_candidates=1,
+        )
+        result = blackjax.parismc.trd(_logdensity, 2, config=config).run(
+            self.next_key(), jnp.full((2,), 0.5)
+        )
+
+        self.assertEqual(int(result.info.reseed_count), 1)
+        self.assertEqual(int(result.info.reseed_iteration), 1)
+        self.assertGreater(
+            int(result.info.parismc_target_evaluations),
+            int(result.parismc_state.total_evals),
+        )
 
     def test_workflow_reports_phase_progress(self):
         events = []
