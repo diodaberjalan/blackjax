@@ -175,8 +175,8 @@ class ParisMCWorkflowConfig:
     reseed_enabled: bool = True
     reseed_live_threshold: int = 8
     reseed_stability_iterations: int = 100
-    reseed_probe_samples: int = 256
-    reseed_top_seed_candidates: int = 16
+    reseed_num_new_seeds: int = 100
+    reseed_sigma: float = 5.0
     tempered: TemperedInitializationConfig = field(
         default_factory=TemperedInitializationConfig
     )
@@ -350,10 +350,10 @@ def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
         raise ValueError("reseed_live_threshold must be positive")
     if config.reseed_stability_iterations < 1:
         raise ValueError("reseed_stability_iterations must be positive")
-    if config.reseed_probe_samples < 10:
-        raise ValueError("reseed_probe_samples must be at least 10")
-    if config.reseed_top_seed_candidates < 1:
-        raise ValueError("reseed_top_seed_candidates must be positive")
+    if config.reseed_num_new_seeds < 1:
+        raise ValueError("reseed_num_new_seeds must be positive")
+    if config.reseed_sigma <= 0.0:
+        raise ValueError("reseed_sigma must be positive")
     if not 0.0 < config.evidence_fraction <= 1.0:
         raise ValueError("evidence_fraction must be in (0, 1]")
     beta = config.finalizer.uniform_proposal_weight
@@ -380,90 +380,51 @@ def _unit_cube_logprior(position: Array) -> Array:
     return jnp.where(jnp.all((position >= 0.0) & (position <= 1.0)), 0.0, -jnp.inf)
 
 
-def _seed_ess_reseed(
+def _bounded_reseed(
     rng_key: PRNGKey,
     logdensity_fn: LogDensity,
     state: parismc.ParisMCState,
-    n_seed: int,
-    probe_samples: int,
-    top_seed_candidates: int,
+    num_new_seeds: int,
+    sigma: float,
 ) -> tuple[Array, Array, Array, int]:
-    """Reproduce the benchmark's single-Gaussian max-ESS seed repair."""
+    """Keep live seeds and add an LHS design inside their joint sigma box."""
     alive_indices = np.flatnonzero(np.asarray(state.alive))
     if alive_indices.size == 0:
-        raise RuntimeError("seed-ESS reseeding requires at least one live process")
-    ranked = alive_indices[
-        np.argsort(np.asarray(state.max_logden)[alive_indices])[::-1]
-    ][:top_seed_candidates]
-    means = state.now_means[jnp.asarray(ranked)]
-    base_diagonals = jnp.maximum(
-        jnp.diagonal(state.now_covariances[jnp.asarray(ranked)], axis1=1, axis2=2),
-        1e-8,
-    )
-    multipliers = jnp.asarray([1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 0.3, 0.1, 0.03, 0.01])
-    candidate_means = jnp.repeat(means, len(multipliers), axis=0)
-    candidate_variances = (
-        jnp.repeat(base_diagonals, len(multipliers), axis=0)
-        * jnp.tile(multipliers, len(means))[:, None]
-    )
-    candidate_sigmas = jnp.sqrt(candidate_variances)
-    candidate_keys = jax.random.split(rng_key, len(candidate_means) + 1)
+        raise RuntimeError("bounded reseeding requires at least one live process")
+    live = jnp.asarray(alive_indices)
+    survivor_points = state.now_means[live]
+    survivor_covariances = state.now_covariances[live]
+    survivor_logdensities = state.max_logden[live]
+    diagonals = jnp.clip(jnp.diagonal(survivor_covariances, axis1=1, axis2=2), 1e-12)
+    radii = sigma * jnp.sqrt(diagonals)
+    lower = jnp.clip(jnp.min(survivor_points - radii, axis=0), 0.0, 1.0)
+    upper = jnp.clip(jnp.max(survivor_points + radii, axis=0), 0.0, 1.0)
+    center = 0.5 * (lower + upper)
+    too_narrow = (upper - lower) < 1e-4
+    lower = jnp.where(too_narrow, jnp.maximum(0.0, center - 5e-5), lower)
+    upper = jnp.where(too_narrow, jnp.minimum(1.0, center + 5e-5), upper)
 
-    def sample_truncated(key, mean, sigma, count):
-        lower = jax.scipy.special.ndtr(-mean / sigma)
-        upper = jax.scipy.special.ndtr((1.0 - mean) / sigma)
-        uniform = jax.random.uniform(
-            key,
-            (count, state.ndim),
-            minval=1e-12,
-            maxval=1 - 1e-12,
-        )
-        probability = lower + uniform * jnp.maximum(upper - lower, 1e-12)
-        return jnp.clip(mean + sigma * jax.scipy.special.ndtri(probability), 0.0, 1.0)
-
-    def score(key, mean, sigma):
-        points = sample_truncated(key, mean, sigma, probe_samples)
-        log_target = jax.vmap(logdensity_fn)(points)
-        z = (points - mean) / sigma
-        log_gaussian = jnp.sum(
-            -0.5 * z**2
-            - jnp.log(sigma)
-            - 0.5 * jnp.log(2 * jnp.pi)
-            - jnp.log(
-                jnp.maximum(
-                    jax.scipy.special.ndtr((1.0 - mean) / sigma)
-                    - jax.scipy.special.ndtr(-mean / sigma),
-                    1e-300,
-                )
-            ),
-            axis=1,
-        )
-        log_proposal = jnp.logaddexp(jnp.log(0.99) + log_gaussian, jnp.log(0.01))
-        log_weights = log_target - log_proposal
-        valid_count = jnp.sum(jnp.isfinite(log_weights))
-        return jnp.where(
-            valid_count >= 10,
-            jnp.exp(
-                2 * jax.scipy.special.logsumexp(log_weights)
-                - jax.scipy.special.logsumexp(2 * log_weights)
-            ),
-            0.0,
-        )
-
-    ess = jax.vmap(score)(candidate_keys[:-1], candidate_means, candidate_sigmas)
-    best = int(jnp.argmax(ess))
-    best_mean = candidate_means[best]
-    best_variance = candidate_variances[best]
-    seed_points = sample_truncated(
-        candidate_keys[-1], best_mean, jnp.sqrt(best_variance), n_seed
+    jitter_key, permutation_key = jax.random.split(rng_key)
+    jitter = jax.random.uniform(jitter_key, (num_new_seeds, state.ndim))
+    strata = (jnp.arange(num_new_seeds)[:, None] + jitter) / num_new_seeds
+    permutation_keys = jax.random.split(permutation_key, state.ndim)
+    permutations = jax.vmap(lambda key: jax.random.permutation(key, num_new_seeds))(
+        permutation_keys
+    ).T
+    unit_lhs = jnp.take_along_axis(strata, permutations, axis=0)
+    new_points = lower + unit_lhs * (upper - lower)
+    new_logdensities = jax.vmap(logdensity_fn)(new_points)
+    new_variance = jnp.maximum(jnp.median(diagonals, axis=0), 1e-8)
+    new_covariances = jnp.broadcast_to(
+        jnp.diag(new_variance),
+        (num_new_seeds, state.ndim, state.ndim),
     )
-    seed_points = seed_points.at[0].set(jnp.clip(best_mean, 0.0, 1.0))
-    seed_logdensities = jax.vmap(logdensity_fn)(seed_points)
-    seed_covariances = jnp.broadcast_to(
-        jnp.diag(best_variance), (n_seed, state.ndim, state.ndim)
+    seed_points = jnp.concatenate([survivor_points, new_points], axis=0)
+    seed_logdensities = jnp.concatenate(
+        [survivor_logdensities, new_logdensities], axis=0
     )
-    evaluations = len(candidate_means) * probe_samples + n_seed
-    return seed_points, seed_logdensities, seed_covariances, evaluations
+    seed_covariances = jnp.concatenate([survivor_covariances, new_covariances], axis=0)
+    return seed_points, seed_logdensities, seed_covariances, num_new_seeds
 
 
 def tempered_initialization(
@@ -903,7 +864,7 @@ def build_workflow(
         def make_raw(seed_points, seed_logdensities, seed_covariances):
             return parismc.as_top_level_api(
                 logdensity_fn,
-                n_seed=config.n_seed,
+                n_seed=int(seed_points.shape[0]),
                 max_iterations=config.max_iterations,
                 gamma=config.gamma,
                 alpha=config.alpha,
@@ -954,15 +915,14 @@ def build_workflow(
                 and low_alive_count >= config.reseed_stability_iterations
             ):
                 key_loop, key_reseed, key_reinit = jax.random.split(key_loop, 3)
-                seed_points, seed_lds, seed_covs, probe_evaluations = _seed_ess_reseed(
+                seed_points, seed_lds, seed_covs, reseed_evaluations = _bounded_reseed(
                     key_reseed,
                     logdensity_fn,
                     state,
-                    config.n_seed,
-                    config.reseed_probe_samples,
-                    config.reseed_top_seed_candidates,
+                    config.reseed_num_new_seeds,
+                    config.reseed_sigma,
                 )
-                prior_parismc_evaluations += int(state.total_evals) + probe_evaluations
+                prior_parismc_evaluations += int(state.total_evals) + reseed_evaluations
                 raw = make_raw(seed_points, seed_lds, seed_covs)
                 state = cast(parismc.ParisMCState, raw.init(position, key_reinit))
                 step = jax.jit(raw.step)

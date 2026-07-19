@@ -222,8 +222,8 @@ trd_config = blackjax.parismc.TRDConfig(
     reseed_enabled=True,
     reseed_live_threshold=8,
     reseed_stability_iterations=100,
-    reseed_probe_samples=256,
-    reseed_top_seed_candidates=16,
+    reseed_num_new_seeds=100,
+    reseed_sigma=5.0,
     tempered=blackjax.parismc.TRDTemperedConfig(
         num_particles=128 * ndim,
         num_mcmc_steps=2,
@@ -552,7 +552,7 @@ if original_10d_result is not None:
 
 #### Step 2d — Configure the TRD extension
 
-TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. Treat the values as one coherent, dimension-scaled policy. For 10D it uses `128 × dimension = 1280` tempered particles so separated regions are represented before ParisMC starts; 11,148 possible ParisMC iterations from the original repository's dimension scaling; `alpha=200` and a 2,000-point trail for stable local adaptation; a compact 1,100-point LHS because tempered SMC already performs global discovery; and Jensen--Shannon merging after a 10-step warmup. The seed-ESS reseed checks the best live Gaussian/covariance-scale proposal using 256 pilot draws and the top 16 live seeds if the live-process count remains below 8 for 100 iterations. The 25% evidence window responds faster after that adaptive initialization.
+TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. Treat the values as one coherent, dimension-scaled policy. For 10D it uses `128 × dimension = 1280` tempered particles so separated regions are represented before ParisMC starts; 11,148 possible ParisMC iterations from the original repository's dimension scaling; `alpha=200` and a 2,000-point trail for stable local adaptation; a compact 1,100-point LHS because tempered SMC already performs global discovery; and Jensen--Shannon merging after a 10-step warmup. If the live-process count remains below 8 for 100 iterations, the workflow retains every surviving seed and adds 100 Latin-hypercube seeds inside their combined 5-sigma covariance box. The 25% evidence window responds faster after that adaptive initialization.
 
 The finalizer settings also follow the latest benchmark. Explicit `None` values
 select the runtime ESS budget because its exact size depends on the observed
@@ -583,8 +583,8 @@ trd_10d_config = blackjax.parismc.TRDConfig(
     reseed_enabled=True,
     reseed_live_threshold=8,
     reseed_stability_iterations=100,
-    reseed_probe_samples=256,
-    reseed_top_seed_candidates=16,
+    reseed_num_new_seeds=100,
+    reseed_sigma=5.0,
     tempered=blackjax.parismc.TRDTemperedConfig(
         num_particles=1_280,  # 128 * 10 dimensions
         num_mcmc_steps=2,
@@ -629,7 +629,7 @@ Execute this cell to run the complete TRD workflow: tempered initialization, Par
 
 ```{code-cell}
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
-TRD_CACHE = Path("parismc_trd_js_reseed_essweighted_v6_10d.npz")
+TRD_CACHE = Path("parismc_trd_js_bounded_reseed_essweighted_v7_10d.npz")
 trd_10d_result = None
 
 if RUN_TRD_10D:

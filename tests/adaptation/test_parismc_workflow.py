@@ -209,14 +209,14 @@ class TestParisMCWorkflow(BlackJAXTest):
 
         self.assertGreater(int(result.info.parismc_iterations), 0)
 
-    def test_benchmark_seed_ess_reseed_is_used(self):
+    def test_bounded_reseed_keeps_survivors_and_adds_100_seeds(self):
         config = replace(
             _small_config(),
             max_iterations=2,
             reseed_live_threshold=5,
             reseed_stability_iterations=1,
-            reseed_probe_samples=10,
-            reseed_top_seed_candidates=1,
+            reseed_num_new_seeds=100,
+            reseed_sigma=5.0,
         )
         result = blackjax.parismc.trd(_logdensity, 2, config=config).run(
             self.next_key(), jnp.full((2,), 0.5)
@@ -224,6 +224,7 @@ class TestParisMCWorkflow(BlackJAXTest):
 
         self.assertEqual(int(result.info.reseed_count), 1)
         self.assertEqual(int(result.info.reseed_iteration), 1)
+        self.assertGreater(int(result.parismc_state.n_proc), 100)
         self.assertGreater(
             int(result.info.parismc_target_evaluations),
             int(result.parismc_state.total_evals),
