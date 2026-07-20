@@ -69,20 +69,71 @@ the transition functional and numerically stable on CPU, GPU, and TPU.
 
 ## TRD extension
 
-TRD is a finite workflow around the original transition:
+TRD is a finite workflow around the original transition. Its standard
+configuration is the one validated by the completed 18-target benchmark.
 
-1. Adaptive tempered SMC supplies dispersed seed positions and covariance
-   estimates.
-2. ParisMC adapts its parallel local proposals from those seeds.
-3. A Gaussian mixture extracted from the live processes, together with a small
-   uniform component, provides defensive importance draws for evidence
-   estimation. Importance-resampled particles are relaxed with random-walk
-   MCMC to return equal-weight posterior draws.
+### 1. Tempered discovery
 
-The relaxation length scales as at least `12 * ndim`. Its evaluation budget is
-resolved from the evaluations already used by ParisMC and is strictly smaller
-than the ParisMC stage. These policies are exposed by
-`blackjax.parismc.trd_mcmc_steps` and `blackjax.parismc.trd_budget`.
+Adaptive tempered SMC moves particles from the unit-cube prior to the target.
+The particle count is `128 * ndim`. After tempering, TRD removes the lowest
+10% of finite-density particles and selects `n_seed` locations by iterative
+farthest-point selection in posterior-standardized coordinates. This prevents
+one well-populated region from occupying the entire seed set.
+
+Each seed receives a local full covariance estimated from nearby tempered
+particles. The automatic neighbourhood size is
+
+```text
+min(max(2 * ndim + 1, 4 * num_particles // n_seed), num_particles)
+```
+
+and the estimate is regularized as 80% full covariance, 20% diagonal
+covariance, plus diagonal jitter.
+
+### 2. ParisMC exploration
+
+ParisMC starts from the selected locations and local covariances. The standard
+dimension rules are:
+
+- `trail_size = 500` through 3D;
+- `trail_size = 2_000` from 4D through 11D;
+- `trail_size = floor(2_000 * ndim / 12)` from 12D upward;
+- `max_iterations = 2_000` through 3D; otherwise
+  `10_000 + 20 * ndim + 30 * ndim * sqrt(ndim)`;
+- `lhs_num = 100 + max(100 * ndim, 10 * ndim**2)`; and
+- Jensen--Shannon merging is checked after a 10-iteration warmup.
+
+For 20D and higher, the standard configuration also monitors raw posterior
+ESS between iterations 300 and 500. Five checks below 1% trigger finalization.
+This is a data-dependent handoff; iteration 340 in the validation run was an
+outcome, not a fixed stopping iteration.
+
+### 3. Bounded finalization
+
+The finalizer budget is computed only after tempering and ParisMC have run.
+Let `E` be their combined target-evaluation count. For adaptive
+full-covariance finalization, a pilot of approximately `E / 10` points is used
+within five defensive-IS-equivalent batches. These batches consume at most
+half of `E`. The remaining budget funds random-walk MCMC, using at least
+`12 * ndim` transitions per chain and at most 2,000 chains. The implementation
+checks the invariant
+
+```text
+finalizer target evaluations < tempered + ParisMC target evaluations.
+```
+
+The pilot and relaxed particles fit a broad full-covariance proposal. Fresh
+adaptive draws provide the evidence estimate. The returned posterior combines
+fresh defensive-IS draws, relaxed MCMC particles, and adaptive
+full-covariance IS draws. Each group receives mass proportional to its measured
+ESS, so group size alone does not determine its influence. Proposal generation,
+target evaluation, and mixture-density evaluation are batched to bound device
+memory.
+
+`blackjax.parismc.trd_mcmc_steps` and `blackjax.parismc.trd_budget` expose the
+basic dimension and budget calculations. The full five-batch policy is selected
+by `TRDFinalizerConfig(adaptive_full_covariance_is=True)` and is already enabled
+by `trd_config(ndim)`.
 
 Raw `dlogZ` measures movement of the evidence estimate, not posterior quality.
 When repeated raw runs show incomplete mode coverage or persistent weight

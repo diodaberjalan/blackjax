@@ -53,8 +53,16 @@ class TestParisMCWorkflow(BlackJAXTest):
         self.assertIsNone(config.finalizer.num_importance_samples)
         self.assertIsNone(config.finalizer.num_mcmc_chains)
         self.assertEqual(config.finalizer.num_mcmc_steps, 10)
+        self.assertTrue(config.finalizer.adaptive_full_covariance_is)
+        self.assertFalse(config.finalizer.use_local_laplace_covariances)
+        self.assertEqual(config.tempered.seed_selection_strategy, "standardized_farthest")
+        self.assertEqual(config.tempered.seed_quality_quantile, 0.10)
+        self.assertIsNone(config.tempered.local_covariance_neighbours)
+        self.assertEqual(config.tempered.local_covariance_shrinkage, 0.20)
         self.assertEqual(config.merge_strategy, "js")
         self.assertTrue(config.reseed_enabled)
+        self.assertTrue(config.low_ess_handoff_enabled)
+        self.assertFalse(parismc_workflow.default_config(10).low_ess_handoff_enabled)
         self.assertIs(blackjax.parismc.trd_config, parismc_workflow.trd_config)
 
     def test_explicit_configuration_types_are_on_public_api(self):

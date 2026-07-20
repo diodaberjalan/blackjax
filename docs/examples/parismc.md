@@ -12,7 +12,24 @@ kernelspec:
 
 # ParisMC in BlackJAX: original algorithm and TRD extension
 
-This tutorial shows how to run ParisMC in BlackJAX and how to use the TRD extension. The examples assume you are comfortable providing a JAX log density and interpreting posterior and evidence diagnostics.
+This tutorial shows how to run ParisMC in BlackJAX and how to use the TRD
+extension. It is written for readers who use MCMC or nested sampling in
+practice: the emphasis is on configuration, execution, diagnostics, and cost
+rather than on introducing posterior or evidence calculations.
+
+By the end, you will be able to:
+
+1. run the corrected original ParisMC configuration through `init` and `step`;
+2. construct every TRD setting explicitly and predict its evaluation bound;
+3. compare posterior geometry, mode allocation, evidence error, and target
+   evaluations on analytic examples; and
+4. distinguish a longer original ParisMC run from the change in workflow made
+   by TRD.
+
+Sections 1--3 introduce the interfaces and budget. Section 4 is the central
+10D experiment. The later targets stress high-dimensional mode allocation and
+a curved ridge, then place those live examples beside the completed 18-target
+benchmark.
 
 - `blackjax.parismc(...)` runs the algorithm from the original ParisMC project.
 - `blackjax.parismc.trd(...)` wraps ParisMC with tempered initialization and a relaxed defensive-importance-sampling finalizer.
@@ -188,20 +205,24 @@ print('The same init/step loop shown above advances this state.')
 pd.Series(config, name='effective value').to_frame()
 ```
 
-## 3. Set up the TRD extension
+## 3. Understand and configure the TRD extension
 
 Here **TRD** means **Tempered initialization + ParisMC + Relaxed Defensive importance sampling**. ParisMC remains the adaptive middle stage; TRD changes how it is initialized and how its weighted output is finalized:
 
 1. **Tempered initialization:** adaptive tempered SMC supplies dispersed seed positions and local covariance estimates. This reduces dependence on whether a finite Latin-hypercube scan hits every narrow or separated mode.
 2. **ParisMC adaptation:** parallel local proposals adapt from those seeds. The final ParisMC state, weights, process histories, and evaluation count remain available.
-3. **Relaxed defensive importance sampling:** the live processes define a Gaussian-mixture proposal, with a small uniform component preserving support over the unit cube. Defensive importance draws estimate the evidence; importance-resampled points are relaxed with dimension-scaled random-walk MCMC to return equal-weight posterior draws.
+3. **Relaxed defensive importance sampling:** the live processes define a Gaussian-mixture proposal, with a small uniform component preserving support over the unit cube. A pilot batch estimates a full covariance, two fresh adaptive batches improve the proposal, a separate two-batch draw supplies posterior candidates, and dimension-scaled random-walk MCMC relaxes resampled candidates. The fresh defensive-IS, MCMC, and adaptive-IS groups are combined in proportion to their measured ESS.
 
 The original method can work well by itself, as the analytic example demonstrates. TRD is useful when the raw trace shows incomplete mode coverage, persistent weight concentration, or biased marginals on narrow, correlated, or multimodal targets. Tempering targets coverage; the finalizer targets the quality of the weighted posterior representation.
 
 The later comparison also gives original ParisMC approximately the same number of target evaluations as TRD. This checks whether an observed improvement comes from the workflow or simply from spending more likelihood evaluations.
 
-The next cell constructs the settings directly. The few expressions containing
-`ndim` make the dimension scaling visible; no preset is loaded.
+The configuration below is the standard policy used by the completed 18-target
+benchmark. The dimension-dependent expressions are deliberately visible; no
+preset or target-name switch is loaded. Tempering uses `128 * ndim` particles.
+After removing the lowest-density 10 percent, standardized farthest-point
+selection preserves geometrically separated seeds. Each seed covariance uses
+nearby tempered particles, with 20 percent shrinkage toward its diagonal.
 
 ```{code-cell}
 trd_config = blackjax.parismc.TRDConfig(
@@ -231,6 +252,10 @@ trd_config = blackjax.parismc.TRDConfig(
         max_tempering_steps=60,
         target_ess=0.8,
         step_size=0.03,
+        seed_selection_strategy="standardized_farthest",
+        seed_quality_quantile=0.10,
+        local_covariance_neighbours=None,
+        local_covariance_shrinkage=0.20,
     ),
     finalizer=blackjax.parismc.TRDFinalizerConfig(
         num_importance_samples=None,
@@ -265,14 +290,34 @@ pd.Series({
 }, name='effective value').to_frame()
 ```
 
-TRD resolves the finalizer budget after observing the ParisMC target-evaluation count. The cell below displays an example allocation and verifies that finalization costs less than the ParisMC stage. Uncomment the `run` lines to execute the complete workflow.
+TRD resolves the finalizer only after observing the combined tempered
+initialization and ParisMC exploration cost $E_X$. With the adaptive
+full-covariance policy, let $n=\lfloor(E_X-1)/10\rfloor$. The pilot uses $n$ evaluations, the adaptive
+proposal uses $2n$ fresh evaluations, and the independent posterior proposal
+uses another $2n$. MCMC receives the remainder, uses at least $12d$ steps per
+chain, and is capped at 2,000 chains. Integer rounding leaves the strict bound
+$E_F=5n+N_{chain}N_{step}<E_X$. Thus finalization can never cost more than
+tempered initialization and ParisMC exploration together. Both exploration
+components are also reported separately.
 
 ```{code-cell}
-example_budget = blackjax.parismc.trd_budget(
-    parismc_evaluations=100_000, ndim=ndim
+example_exploration_cost = 100_000  # tempered initialization + ParisMC
+example_is_batch = max(1, (example_exploration_cost - 1) // 10)
+example_mcmc_steps = blackjax.parismc.trd_mcmc_steps(10, ndim)
+example_mcmc_chains = min(
+    2_000,
+    (example_exploration_cost - 1 - 5 * example_is_batch) // example_mcmc_steps,
 )
-assert example_budget.target_evaluations < 100_000
-pd.Series(example_budget._asdict(), name='evaluation allocation').to_frame()
+example_finalizer_cost = 5 * example_is_batch + example_mcmc_chains * example_mcmc_steps
+assert example_finalizer_cost < example_exploration_cost
+pd.Series({
+    "tempering + ParisMC exploration": example_exploration_cost,
+    "IS batch size": example_is_batch,
+    "IS evaluations (five batches)": 5 * example_is_batch,
+    "MCMC chains": example_mcmc_chains,
+    "MCMC steps per chain": example_mcmc_steps,
+    "finalizer evaluations": example_finalizer_cost,
+}, name="evaluation allocation").to_frame()
 
 # A full run is intentionally explicit because it can be expensive:
 # result = trd.run(jax.random.key(2), mean)
@@ -555,15 +600,19 @@ if original_10d_result is not None:
 
 #### Step 2d — Configure the TRD extension
 
-TRD is not original ParisMC with the same controls followed by an extra correction. The cell below constructs every setting explicitly, without loading a preset. This original-repository target is substantially narrower than the broader paper-like benchmark target. The tempered phase uses 320 particles and converts them to ParisMC seeds with a density-ordered diversity pass: separated high-density locations are retained first, then remaining slots are filled by density. This prevents a strongly represented mode from consuming the seed pool. Jensen--Shannon merging remains enabled, but its 1,000-step warmup prevents those separated seed groups from merging before the 200-step convergence check. If the live-process count remains below 8 for 100 iterations, the workflow retains every surviving seed and adds 100 Latin-hypercube seeds inside their combined 5-sigma covariance box.
+The cell below writes out the same dimension-scaled policy used in the verified
+18-target suite. For this 10D problem it uses 1,280 tempered particles,
+standardized farthest-point seed selection, and automatically sized local
+neighbourhoods. Jensen--Shannon merging is active after the standard 10-step
+warmup. If the live-process count remains below 8 for 100 iterations, reseeding
+retains every survivor and adds 100 Latin-hypercube seeds inside their combined
+5-sigma covariance box.
 
-The finalizer settings also follow the latest benchmark. Explicit `None` values
-select the runtime ESS budget because its exact size depends on the observed
-ParisMC cost: roughly two thirds of the available evaluations go to defensive
-importance sampling and one third to dimension-scaled MCMC, with the complete
-finalizer strictly cheaper than the ParisMC stage. The returned posterior is
-the benchmark's ESS-weighted union of those importance draws and relaxed
-chains. Proposal components retain the learned ParisMC process weights
+Explicit `None` values make the finalizer derive its size from the observed
+ParisMC cost. Five IS-equivalent batches use approximately half of that budget;
+dimension-scaled MCMC uses the remainder. The returned posterior is the
+ESS-weighted union of fresh defensive-IS draws, relaxed chains, and adaptive
+full-covariance IS draws. Proposal components retain the learned process weights
 (`component_weight_exponent=1`), while stratified sampling and systematic
 resampling reduce allocation noise.
 
@@ -576,7 +625,7 @@ trd_10d_config = blackjax.parismc.TRDConfig(
     trail_size=2_000,
     lhs_num=1_100,
     merge_dist=0.5,
-    merge_warmup_steps=1_000,
+    merge_warmup_steps=10,
     merge_interval=1,
     evidence_fraction=0.25,
     merge_strategy="js",
@@ -589,13 +638,17 @@ trd_10d_config = blackjax.parismc.TRDConfig(
     reseed_num_new_seeds=100,
     reseed_sigma=5.0,
     tempered=blackjax.parismc.TRDTemperedConfig(
-        num_particles=320,
+        num_particles=128 * paper_target.ndim,
         num_mcmc_steps=2,
         num_integration_steps=8,
         max_tempering_steps=60,
         target_ess=0.8,
         step_size=0.03,
         seed_diversity_radius=0.15,
+        seed_selection_strategy="standardized_farthest",
+        seed_quality_quantile=0.10,
+        local_covariance_neighbours=None,
+        local_covariance_shrinkage=0.20,
     ),
     finalizer=blackjax.parismc.TRDFinalizerConfig(
         num_importance_samples=None,
@@ -605,13 +658,16 @@ trd_10d_config = blackjax.parismc.TRDConfig(
         uniform_proposal_weight=0.01,
         covariance_inflation=1.0,
         global_proposal_weight=0.1,
-        use_local_laplace_covariances=True,
+        use_local_laplace_covariances=False,
         stratified_component_sampling=True,
         systematic_resampling=True,
         use_component_local_mcmc=True,
         component_weight_exponent=1.0,
         local_covariance_inflation=1.0,
         local_covariance_jitter=1e-6,
+        adaptive_full_covariance_is=True,
+        max_mcmc_chains=2_000,
+        evaluation_batch_size=4_096,
     ),
 )
 
@@ -633,7 +689,7 @@ Execute this cell to run the complete TRD workflow: tempered initialization, Par
 
 ```{code-cell}
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
-TRD_CACHE = Path("parismc_trd_diverse_allmodes_v10_10d.npz")
+TRD_CACHE = Path("parismc_trd_standard18_v11_10d.npz")
 trd_10d_result = None
 
 if RUN_TRD_10D:
@@ -858,13 +914,16 @@ complex20_trd_config = blackjax.parismc.TRDConfig(
         uniform_proposal_weight=0.01,
         covariance_inflation=1.0,
         global_proposal_weight=0.1,
-        use_local_laplace_covariances=True,
+        use_local_laplace_covariances=False,
         stratified_component_sampling=True,
         systematic_resampling=True,
         use_component_local_mcmc=True,
         component_weight_exponent=1.0,
         local_covariance_inflation=1.0,
         local_covariance_jitter=1e-6,
+        adaptive_full_covariance_is=True,
+        max_mcmc_chains=2_000,
+        evaluation_batch_size=4_096,
     ),
 )
 
@@ -1093,8 +1152,8 @@ chirp_trd_config = blackjax.parismc.TRDConfig(
     alpha=200,
     trail_size=2_000,
     lhs_num=900,
-    merge_dist=0.3,
-    merge_warmup_steps=20,
+    merge_dist=0.5,
+    merge_warmup_steps=10,
     merge_interval=1,
     evidence_fraction=0.25,
     merge_strategy="js",
@@ -1114,6 +1173,10 @@ chirp_trd_config = blackjax.parismc.TRDConfig(
         target_ess=0.8,
         step_size=0.03,
         seed_diversity_radius=0.08,
+        seed_selection_strategy="standardized_farthest",
+        seed_quality_quantile=0.10,
+        local_covariance_neighbours=None,
+        local_covariance_shrinkage=0.20,
     ),
     finalizer=blackjax.parismc.TRDFinalizerConfig(
         num_importance_samples=None,
@@ -1122,13 +1185,16 @@ chirp_trd_config = blackjax.parismc.TRDConfig(
         uniform_proposal_weight=0.01,
         covariance_inflation=1.0,
         global_proposal_weight=0.1,
-        use_local_laplace_covariances=True,
+        use_local_laplace_covariances=False,
         stratified_component_sampling=True,
         systematic_resampling=True,
         use_component_local_mcmc=True,
         component_weight_exponent=1.0,
         local_covariance_inflation=1.0,
         local_covariance_jitter=1e-6,
+        adaptive_full_covariance_is=True,
+        max_mcmc_chains=2_000,
+        evaluation_batch_size=4_096,
     ),
 )
 ```
@@ -1136,7 +1202,7 @@ chirp_trd_config = blackjax.parismc.TRDConfig(
 ```{code-cell}
 RUN_CHIRP8 = True
 CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_iter3100_v3.npz")
-CHIRP_TRD_CACHE = Path("parismc_trd_chirp8_v1.npz")
+CHIRP_TRD_CACHE = Path("parismc_trd_chirp8_standard18_v2.npz")
 
 if RUN_CHIRP8:
     chirp_original = blackjax.parismc(

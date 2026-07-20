@@ -365,7 +365,18 @@ def trd_config(ndim: int) -> ParisMCWorkflowConfig:
         trail_size=trail_size,
         max_iterations=max_iterations,
         lhs_num=lhs_num,
-        tempered=TemperedInitializationConfig(num_particles=128 * ndim),
+        low_ess_handoff_enabled=ndim >= 20,
+        tempered=TemperedInitializationConfig(
+            num_particles=128 * ndim,
+            seed_selection_strategy="standardized_farthest",
+            seed_quality_quantile=0.10,
+            local_covariance_neighbours=None,
+            local_covariance_shrinkage=0.20,
+        ),
+        finalizer=RelaxedDefensiveISConfig(
+            use_local_laplace_covariances=False,
+            adaptive_full_covariance_is=True,
+        ),
     )
 
 
