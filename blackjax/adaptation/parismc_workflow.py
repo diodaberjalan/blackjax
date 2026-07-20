@@ -146,9 +146,10 @@ class RelaxedDefensiveISConfig:
     importance_sample_fraction
         Optional importance-draw fraction of the complete exploration cost.
         ``None`` uses the generic strict sub-exploration budget allocator.
-    mcmc_chain_fraction
-        Optional posterior-chain fraction of the exploration cost, before the
-        ``max_mcmc_chains`` cap.
+    mcmc_evaluation_fraction
+        Optional fraction of exploration evaluations assigned to MCMC. The
+        workflow divides this budget by the dimension-scaled number of MCMC
+        steps to obtain a chain count, then applies ``max_mcmc_chains``.
     evaluation_batch_size
         Maximum points evaluated together in defensive mixture operations.
     """
@@ -168,9 +169,10 @@ class RelaxedDefensiveISConfig:
     local_covariance_inflation: float = 1.0
     local_covariance_jitter: float = 1e-6
     importance_sample_fraction: float | None = None
-    mcmc_chain_fraction: float | None = None
+    mcmc_evaluation_fraction: float | None = None
     max_mcmc_chains: int = 2_000
     evaluation_batch_size: int = 4_096
+    adaptive_full_covariance_is: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,7 +438,7 @@ def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
         raise ValueError("local_covariance_inflation must be positive")
     if config.finalizer.local_covariance_jitter < 0.0:
         raise ValueError("local_covariance_jitter must be non-negative")
-    for field_name in ("importance_sample_fraction", "mcmc_chain_fraction"):
+    for field_name in ("importance_sample_fraction", "mcmc_evaluation_fraction"):
         fraction = getattr(config.finalizer, field_name)
         if fraction is not None and not 0.0 < fraction <= 1.0:
             raise ValueError(f"{field_name} must be in (0, 1] or None")
@@ -717,8 +719,8 @@ def _laplace_covariance(
     return jnp.where(valid, covariance, fallback)
 
 
-def _mixture_logpdf(
-    points: Array, means: Array, covariances: Array, weights: Array, beta: float
+def _gaussian_mixture_logpdf(
+    points: Array, means: Array, covariances: Array, weights: Array
 ) -> Array:
     ndim = points.shape[-1]
     signs, logdets = jnp.linalg.slogdet(covariances)
@@ -729,9 +731,15 @@ def _mixture_logpdf(
         ndim * jnp.log(2.0 * jnp.pi) + logdets[None, :] + quadratic
     )
     component_logpdf = jnp.where(signs[None, :] > 0, component_logpdf, -jnp.inf)
-    gaussian_logpdf = jax.scipy.special.logsumexp(
+    return jax.scipy.special.logsumexp(
         jnp.log(jnp.maximum(weights, 1e-300))[None, :] + component_logpdf, axis=1
     )
+
+
+def _mixture_logpdf(
+    points: Array, means: Array, covariances: Array, weights: Array, beta: float
+) -> Array:
+    gaussian_logpdf = _gaussian_mixture_logpdf(points, means, covariances, weights)
     in_cube = jnp.all((points >= 0.0) & (points <= 1.0), axis=1)
     uniform_logpdf = jnp.where(in_cube, 0.0, -jnp.inf)
     return jnp.logaddexp(
@@ -813,8 +821,10 @@ def relaxed_defensive_is(
     # Retain a broad full-covariance component from tempered SMC. ParisMC local
     # processes can become narrow before finalization, especially in high
     # dimensions; this component preserves the globally identified geometry.
-    global_covariance = _laplace_covariance(
-        logdensity_fn, tempered_mean, tempered_covariance
+    global_covariance = (
+        _laplace_covariance(logdensity_fn, tempered_mean, tempered_covariance)
+        if use_local_laplace
+        else tempered_covariance
     )
     means = jnp.concatenate([tempered_mean[None, :], means], axis=0)
     covariances = jnp.concatenate(
@@ -832,7 +842,7 @@ def relaxed_defensive_is(
         ],
         axis=0,
     )
-    laplace_evaluations = 1
+    laplace_evaluations = 1 if use_local_laplace else 0
     if use_local_laplace:
         # Mixture extraction compacts storage, so only live processes incur a
         # local Hessian evaluation.
@@ -842,7 +852,7 @@ def relaxed_defensive_is(
     )
     fractional_budget = (
         config.importance_sample_fraction is not None
-        or config.mcmc_chain_fraction is not None
+        or config.mcmc_evaluation_fraction is not None
     )
     resolved_budget = (
         trd_budget(
@@ -851,12 +861,16 @@ def relaxed_defensive_is(
             requested_mcmc_steps=config.num_mcmc_steps,
             overhead_evaluations=laplace_evaluations,
         )
-        if automatic_budget and not fractional_budget
+        if automatic_budget
+        and not fractional_budget
+        and not config.adaptive_full_covariance_is
         else None
     )
     n_is = config.num_importance_samples
     if n_is is None:
-        if config.importance_sample_fraction is not None:
+        if config.adaptive_full_covariance_is:
+            n_is = max(1, (parismc_evaluations - 1 - laplace_evaluations) // 10)
+        elif config.importance_sample_fraction is not None:
             n_is = max(
                 1,
                 math.ceil(config.importance_sample_fraction * parismc_evaluations),
@@ -930,10 +944,22 @@ def relaxed_defensive_is(
 
     n_chains = config.num_mcmc_chains
     if n_chains is None:
-        if config.mcmc_chain_fraction is not None:
+        if config.adaptive_full_covariance_is:
+            adaptive_steps = trd_mcmc_steps(config.num_mcmc_steps, means.shape[1])
+            remaining = max(parismc_evaluations - 1 - laplace_evaluations - 5 * n_is, 0)
+            n_chains = min(config.max_mcmc_chains, max(1, remaining // adaptive_steps))
+        elif config.mcmc_evaluation_fraction is not None:
+            fractional_steps = trd_mcmc_steps(config.num_mcmc_steps, means.shape[1])
             n_chains = min(
                 config.max_mcmc_chains,
-                max(1, math.ceil(config.mcmc_chain_fraction * parismc_evaluations)),
+                max(
+                    1,
+                    math.floor(
+                        config.mcmc_evaluation_fraction
+                        * parismc_evaluations
+                        / fractional_steps
+                    ),
+                ),
             )
         else:
             n_chains = (
@@ -964,7 +990,7 @@ def relaxed_defensive_is(
         if resolved_budget is not None
         else (
             trd_mcmc_steps(config.num_mcmc_steps, ndim)
-            if fractional_budget
+            if fractional_budget or config.adaptive_full_covariance_is
             else config.num_mcmc_steps
         )
     )
@@ -1004,28 +1030,153 @@ def relaxed_defensive_is(
         mcmc_step, (positions, current_logdensity, jnp.asarray(0)), step_keys
     )
     acceptance_rate = accepted / (n_chains * n_steps)
-    # Match the validated benchmark finalizer: retain the already evaluated
-    # importance draws and combine them with the relaxed chains in proportion
-    # to each group's measured ESS. This avoids discarding the high-ESS group
-    # merely because MCMC relaxation was requested.
+
+    def draw_defensive(draw_key, count, draw_means, draw_covariances, draw_weights):
+        key_kind, key_component, key_normal, key_uniform = jax.random.split(draw_key, 4)
+        draw_uniform = jax.random.bernoulli(key_kind, beta, (count,))
+        draw_components = jax.random.categorical(
+            key_component,
+            jnp.log(jnp.maximum(draw_weights, 1e-300)),
+            shape=(count,),
+        )
+        draw_normals = jax.random.normal(key_normal, (count, ndim))
+        draw_cholesky = jnp.linalg.cholesky(draw_covariances)
+        gaussian_chunks = [
+            draw_means[draw_components[start : start + config.evaluation_batch_size]]
+            + jnp.einsum(
+                "nij,nj->ni",
+                draw_cholesky[
+                    draw_components[start : start + config.evaluation_batch_size]
+                ],
+                draw_normals[start : start + config.evaluation_batch_size],
+            )
+            for start in range(0, count, config.evaluation_batch_size)
+        ]
+        gaussian = jnp.concatenate(gaussian_chunks)
+        uniform = jax.random.uniform(key_uniform, gaussian.shape)
+        return jnp.where(draw_uniform[:, None], uniform, gaussian)
+
+    def evaluate_defensive(points, eval_means, eval_covariances, eval_weights):
+        log_q = _batched_mixture_logpdf(
+            points,
+            eval_means,
+            eval_covariances,
+            eval_weights,
+            beta,
+            config.evaluation_batch_size,
+        )
+        point_in_cube = jnp.all((points >= 0.0) & (points <= 1.0), axis=1)
+        log_pi = jnp.concatenate(
+            [
+                jax.vmap(logdensity_fn)(
+                    points[start : start + config.evaluation_batch_size]
+                )
+                for start in range(
+                    0, int(points.shape[0]), config.evaluation_batch_size
+                )
+            ]
+        )
+        log_pi = jnp.where(point_in_cube, log_pi, -jnp.inf)
+        return log_pi - log_q, point_in_cube
+
+    # Combine independently evaluated posterior groups in direct proportion to
+    # measured ESS, matching the completed 18-target benchmark.
     mcmc_weights = jnp.full((n_chains,), 1.0 / n_chains)
     mcmc_ess = jnp.asarray(n_chains, dtype=importance_ess.dtype)
-    is_group_weight = importance_ess / (importance_ess + mcmc_ess)
-    valid_is_indices = jnp.asarray(
-        np.flatnonzero(np.asarray(in_cube & jnp.isfinite(log_weights)))
-    )
-    valid_is_samples = proposal_points[valid_is_indices]
-    valid_is_weights = normalized_weights[valid_is_indices]
-    valid_is_weights = valid_is_weights / jnp.sum(valid_is_weights)
-    samples = jnp.concatenate([valid_is_samples, samples], axis=0)
-    weights = jnp.concatenate(
-        [
-            is_group_weight * valid_is_weights,
-            (1.0 - is_group_weight) * mcmc_weights,
-        ]
-    )
+    if config.adaptive_full_covariance_is:
+        pilot_fraction = importance_ess / (importance_ess + mcmc_ess)
+        fit_samples = jnp.concatenate([proposal_points, samples], axis=0)
+        fit_weights = jnp.concatenate(
+            [pilot_fraction * normalized_weights, (1.0 - pilot_fraction) * mcmc_weights]
+        )
+        adaptive_mean = jnp.sum(fit_weights[:, None] * fit_samples, axis=0)
+        adaptive_difference = fit_samples - adaptive_mean
+        adaptive_covariance = jnp.einsum(
+            "n,ni,nj->ij", fit_weights, adaptive_difference, adaptive_difference
+        )
+        adaptive_covariance = 0.5 * (
+            adaptive_covariance + adaptive_covariance.T
+        ) + 1e-6 * jnp.eye(ndim)
+        adaptive_means = jnp.concatenate([adaptive_mean[None, :], means], axis=0)
+        adaptive_covariances = jnp.concatenate(
+            [adaptive_covariance[None, :, :], covariances], axis=0
+        )
+        adaptive_weights = jnp.concatenate(
+            [jnp.asarray([0.5]), 0.5 * component_weights]
+        )
+        adaptive_count = 2 * n_is
+        adaptive_points = draw_defensive(
+            jax.random.fold_in(rng_key, 91),
+            adaptive_count,
+            adaptive_means,
+            adaptive_covariances,
+            adaptive_weights,
+        )
+        adaptive_log_weights, adaptive_in_cube = evaluate_defensive(
+            adaptive_points,
+            adaptive_means,
+            adaptive_covariances,
+            adaptive_weights,
+        )
+        log_evidence = jax.scipy.special.logsumexp(adaptive_log_weights) - jnp.log(
+            adaptive_count
+        )
+        posterior_count = 2 * n_is
+        posterior_points = draw_defensive(
+            jax.random.fold_in(rng_key, 92),
+            posterior_count,
+            means,
+            covariances,
+            component_weights,
+        )
+        posterior_log_weights, posterior_in_cube = evaluate_defensive(
+            posterior_points, means, covariances, component_weights
+        )
+        group_points = []
+        group_weights = []
+        group_ess = []
+        for group_samples, group_log_weights, group_valid in (
+            (posterior_points, posterior_log_weights, posterior_in_cube),
+            (adaptive_points, adaptive_log_weights, adaptive_in_cube),
+        ):
+            valid_indices = jnp.asarray(
+                np.flatnonzero(
+                    np.asarray(group_valid & jnp.isfinite(group_log_weights))
+                )
+            )
+            normalized = jax.nn.softmax(group_log_weights)[valid_indices]
+            normalized = normalized / jnp.sum(normalized)
+            group_points.append(group_samples[valid_indices])
+            group_weights.append(normalized)
+            group_ess.append(1.0 / jnp.sum(normalized * normalized))
+        group_points.insert(1, samples)
+        group_weights.insert(1, mcmc_weights)
+        group_ess.insert(1, mcmc_ess)
+        reliability = jnp.asarray(group_ess)
+        reliability = reliability / jnp.sum(reliability)
+        samples = jnp.concatenate(group_points, axis=0)
+        weights = jnp.concatenate(
+            [weight * reliability[index] for index, weight in enumerate(group_weights)]
+        )
+        importance_ess = group_ess[2]
+        evaluations = laplace_evaluations + 5 * n_is + n_chains * n_steps
+    else:
+        is_group_weight = importance_ess / (importance_ess + mcmc_ess)
+        valid_is_indices = jnp.asarray(
+            np.flatnonzero(np.asarray(in_cube & jnp.isfinite(log_weights)))
+        )
+        valid_is_samples = proposal_points[valid_is_indices]
+        valid_is_weights = normalized_weights[valid_is_indices]
+        valid_is_weights = valid_is_weights / jnp.sum(valid_is_weights)
+        samples = jnp.concatenate([valid_is_samples, samples], axis=0)
+        weights = jnp.concatenate(
+            [
+                is_group_weight * valid_is_weights,
+                (1.0 - is_group_weight) * mcmc_weights,
+            ]
+        )
+        evaluations = laplace_evaluations + n_is + n_chains * n_steps
     weights = weights / jnp.sum(weights)
-    evaluations = laplace_evaluations + n_is + n_chains * n_steps
     if automatic_budget and evaluations >= parismc_evaluations:
         raise RuntimeError("TRD finalizer must be cheaper than its ParisMC phase")
     return RelaxedDefensiveISResult(

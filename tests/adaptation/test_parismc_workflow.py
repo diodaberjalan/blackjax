@@ -237,7 +237,7 @@ class TestParisMCWorkflow(BlackJAXTest):
                 num_importance_samples=None,
                 num_mcmc_chains=None,
                 importance_sample_fraction=0.10,
-                mcmc_chain_fraction=0.05,
+                mcmc_evaluation_fraction=0.50,
                 max_mcmc_chains=5,
                 evaluation_batch_size=3,
             ),
@@ -250,6 +250,29 @@ class TestParisMCWorkflow(BlackJAXTest):
             result.info.parismc_target_evaluations
         )
         self.assertLess(int(result.info.finalizer_target_evaluations), exploration)
+
+    def test_adaptive_full_covariance_budget_uses_ess_weighted_groups(self):
+        config = replace(
+            _small_config(),
+            finalizer=replace(
+                _small_config().finalizer,
+                num_importance_samples=None,
+                num_mcmc_chains=None,
+                adaptive_full_covariance_is=True,
+                max_mcmc_chains=5,
+                evaluation_batch_size=3,
+            ),
+        )
+        result = blackjax.parismc.trd(_bimodal_logdensity, 2, config=config).run(
+            self.next_key(), jnp.full((2,), 0.5)
+        )
+
+        exploration = int(result.info.tempered_target_evaluations) + int(
+            result.info.parismc_target_evaluations
+        )
+        self.assertLess(int(result.info.finalizer_target_evaluations), exploration)
+        self.assertAlmostEqual(float(jnp.sum(result.weights)), 1.0, places=5)
+        self.assertGreater(result.samples.shape[0], 5)
 
     def test_workflow_accepts_original_single_merge_strategy(self):
         config = replace(
