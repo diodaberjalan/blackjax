@@ -744,7 +744,253 @@ if original_10d_result is not None and trd_10d_result is not None:
     );
 ```
 
-## 5. Compare the algorithms on hard targets
+## 5. Run a correlated Gaussian in 20 dimensions
+
+This second live example removes mode discovery and instead tests whether the
+sampler preserves a dense, non-axis-aligned covariance. The target is the
+versioned `Correlated Gaussian 20D` benchmark. Its reference evidence accounts
+for truncation by the unit cube.
+
+```{code-cell}
+from benchmarks.parismc_modes.targets import make_targets
+
+targets_by_name = {target.name: target for target in make_targets(reference_samples=2**12)}
+corr20_target = targets_by_name["Correlated Gaussian 20D"]
+corr20_reference_cov = np.asarray(corr20_target.true_cov)
+
+pd.Series({
+    "dimension": corr20_target.ndim,
+    "reference log Z": corr20_target.reference_logz,
+    "largest absolute correlation": np.max(np.abs(
+        corr20_reference_cov / np.sqrt(np.outer(np.diag(corr20_reference_cov), np.diag(corr20_reference_cov)))
+        - np.eye(corr20_target.ndim)
+    )),
+})
+```
+
+The original configuration comes from the public dimension-scaled helper. The
+TRD configuration is explicit; its tempered seed diversity is retained even
+though this target has one connected mode.
+
+```{code-cell}
+corr20_original_config = blackjax.parismc.original_recommended_config(
+    corr20_target.ndim,
+    expected_num_modes=1,
+    init_cov_scale=0.025,
+)
+corr20_original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
+
+corr20_trd_config = blackjax.parismc.TRDConfig(
+    n_seed=100,
+    max_iterations=13_083,
+    gamma=100,
+    alpha=200,
+    trail_size=3_333,
+    lhs_num=4_100,
+    merge_dist=0.5,
+    merge_warmup_steps=10,
+    merge_interval=1,
+    evidence_fraction=0.25,
+    merge_strategy="js",
+    convergence_threshold=0.01,
+    convergence_warmup=200,
+    convergence_patience=8,
+    reseed_enabled=True,
+    reseed_live_threshold=8,
+    reseed_stability_iterations=100,
+    reseed_num_new_seeds=100,
+    reseed_sigma=5.0,
+    tempered=blackjax.parismc.TRDTemperedConfig(
+        num_particles=2_560,  # 128 * dimension
+        num_mcmc_steps=2,
+        num_integration_steps=8,
+        max_tempering_steps=60,
+        target_ess=0.8,
+        step_size=0.03,
+        seed_diversity_radius=0.15,
+    ),
+    finalizer=blackjax.parismc.TRDFinalizerConfig(
+        num_importance_samples=None,
+        num_mcmc_chains=None,
+        num_mcmc_steps=10,
+        uniform_proposal_weight=0.01,
+        covariance_inflation=1.0,
+        global_proposal_weight=0.1,
+        use_local_laplace_covariances=True,
+        stratified_component_sampling=True,
+        systematic_resampling=True,
+        use_component_local_mcmc=True,
+        component_weight_exponent=1.0,
+        local_covariance_inflation=1.0,
+        local_covariance_jitter=1e-6,
+    ),
+)
+
+display(pd.Series(corr20_original_config, name="Original ParisMC"))
+display(pd.Series({
+    "tempered particles": corr20_trd_config.tempered.num_particles,
+    "ParisMC maximum iterations": corr20_trd_config.max_iterations,
+    "merge strategy": corr20_trd_config.merge_strategy,
+    "merge interval": corr20_trd_config.merge_interval,
+}, name="TRD-ParisMC"))
+```
+
+Run both workflows. These are independent live calculations and use separate
+cache files.
+
+```{code-cell}
+RUN_CORR20 = True
+CORR20_ORIGINAL_CACHE = Path("parismc_original_corr20_v1.npz")
+CORR20_TRD_CACHE = Path("parismc_trd_corr20_v1.npz")
+
+if RUN_CORR20:
+    corr20_progress_bars = {}
+
+    def show_corr20_progress(phase, completed, total):
+        if phase not in corr20_progress_bars:
+            corr20_progress_bars[phase] = tqdm(total=total, desc=f"Correlated 20D {phase}")
+        bar = corr20_progress_bars[phase]
+        bar.total = total
+        bar.update(max(0, completed - bar.n))
+        if completed >= total:
+            bar.close()
+
+    corr20_original_algorithm = blackjax.parismc(
+        corr20_target.logdensity, **corr20_original_config
+    )
+    corr20_key = jax.random.key(20260725)
+    corr20_key, corr20_init_key = jax.random.split(corr20_key)
+    corr20_state = corr20_original_algorithm.init(
+        jnp.full(corr20_target.ndim, 0.5), corr20_init_key
+    )
+    corr20_step = jax.jit(corr20_original_algorithm.step)
+    corr20_trace = []
+    corr20_stable = 0
+    for iteration in trange(
+        corr20_original_config["max_iterations"], desc="Original ParisMC correlated 20D"
+    ):
+        corr20_key, corr20_step_key = jax.random.split(corr20_key)
+        corr20_state, corr20_info = corr20_step(corr20_step_key, corr20_state)
+        corr20_trace.append(corr20_info.logZ)
+        if iteration + 1 >= corr20_original_stop["warmup"]:
+            corr20_stable = (
+                corr20_stable + 1
+                if float(corr20_info.dlogZ) <= corr20_original_stop["threshold"]
+                else 0
+            )
+            if corr20_stable >= corr20_original_stop["patience"]:
+                break
+    corr20_original_samples, corr20_original_weights = blackjax.parismc.weighted_samples(
+        corr20_state
+    )
+    corr20_original_result = SimpleNamespace(
+        samples=corr20_original_samples,
+        weights=corr20_original_weights,
+        log_evidence=corr20_info.logZ,
+        total_target_evaluations=corr20_state.total_evals,
+        log_evidence_trace=jnp.asarray(corr20_trace),
+    )
+    np.savez_compressed(
+        CORR20_ORIGINAL_CACHE,
+        samples=np.asarray(corr20_original_result.samples),
+        weights=np.asarray(corr20_original_result.weights),
+        log_evidence=float(corr20_original_result.log_evidence),
+        total_target_evaluations=int(corr20_original_result.total_target_evaluations),
+        log_evidence_trace=np.asarray(corr20_original_result.log_evidence_trace),
+    )
+
+    corr20_workflow = blackjax.parismc.trd(
+        corr20_target.logdensity, corr20_target.ndim, config=corr20_trd_config
+    ).run(
+        jax.random.key(20260726),
+        jnp.full(corr20_target.ndim, 0.5),
+        progress_fn=show_corr20_progress,
+    )
+    corr20_trd_result = SimpleNamespace(
+        samples=corr20_workflow.samples,
+        weights=corr20_workflow.weights,
+        log_evidence=corr20_workflow.info.log_evidence,
+        total_target_evaluations=corr20_workflow.info.target_evaluations,
+        log_evidence_trace=corr20_workflow.info.log_evidence_trace,
+    )
+    np.savez_compressed(
+        CORR20_TRD_CACHE,
+        samples=np.asarray(corr20_trd_result.samples),
+        weights=np.asarray(corr20_trd_result.weights),
+        log_evidence=float(corr20_trd_result.log_evidence),
+        total_target_evaluations=int(corr20_trd_result.total_target_evaluations),
+        log_evidence_trace=np.asarray(corr20_trd_result.log_evidence_trace),
+    )
+else:
+    original_cached = np.load(CORR20_ORIGINAL_CACHE)
+    trd_cached = np.load(CORR20_TRD_CACHE)
+    corr20_original_result = SimpleNamespace(
+        **{name: original_cached[name] for name in original_cached.files}
+    )
+    corr20_trd_result = SimpleNamespace(
+        **{name: trd_cached[name] for name in trd_cached.files}
+    )
+```
+
+The diagnostic below checks evidence and the first four dimensions directly,
+then compares correlation matrices across all 20 dimensions. The reference
+covariance is the untruncated Gaussian covariance, so the correlation error is
+an informative geometric diagnostic rather than an exact finite-cube identity.
+
+```{code-cell}
+def weighted_covariance(result):
+    samples, weights = normalized_sample_view(result)
+    mean = np.sum(weights[:, None] * samples, axis=0)
+    centered = samples - mean
+    return np.einsum("n,ni,nj->ij", weights, centered, centered)
+
+
+def correlation(covariance):
+    scale = np.sqrt(np.maximum(np.diag(covariance), 1e-16))
+    return covariance / np.outer(scale, scale)
+
+
+corr20_rows = []
+for label, result in {
+    "Original ParisMC": corr20_original_result,
+    "TRD-ParisMC": corr20_trd_result,
+}.items():
+    estimated_correlation = correlation(weighted_covariance(result))
+    reference_correlation = correlation(corr20_reference_cov)
+    corr20_rows.append({
+        "method": label,
+        "log Z": float(result.log_evidence),
+        "absolute log Z error": abs(float(result.log_evidence) - corr20_target.reference_logz),
+        "target evaluations": int(result.total_target_evaluations),
+        "correlation RMSE": float(np.sqrt(np.mean((estimated_correlation - reference_correlation) ** 2))),
+    })
+display(pd.DataFrame(corr20_rows).set_index("method"))
+
+comparison_corner_plot(
+    {
+        "Original ParisMC": corr20_original_result,
+        "TRD-ParisMC": corr20_trd_result,
+    },
+    "Correlated Gaussian 20D: first four dimensions",
+)
+
+fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+matrices = [
+    correlation(corr20_reference_cov),
+    correlation(weighted_covariance(corr20_original_result)),
+    correlation(weighted_covariance(corr20_trd_result)),
+]
+for axis, matrix, title in zip(
+    axes, matrices, ["Reference", "Original ParisMC", "TRD-ParisMC"]
+):
+    image = axis.imshow(matrix, vmin=-1, vmax=1, cmap="coolwarm")
+    axis.set_title(title)
+    axis.set(xlabel="dimension", ylabel="dimension")
+fig.colorbar(image, ax=axes, shrink=0.8, label="correlation")
+plt.show()
+```
+
+## 6. Compare the algorithms on hard targets
 
 Now look at recorded runs on targets with multiple peaks, narrow regions, or correlated parameters. Each target has three rows:
 
@@ -798,7 +1044,7 @@ For each target, the grey bar is original ParisMC, the blue bar is the evaluatio
 
 This is one reproducible seed, not a universal ranking. For an application, repeat several PRNG seeds and inspect joint structure, mode occupancy, evidence stability, and the parameter summaries relevant to the physical model.
 
-## 6. Use the benchmark targets
+## 7. Use the benchmark targets
 
 The analytic targets used for the comparison are included in `targets.py`. Each target provides a JAX log density, dimension, reference evidence, and reference-sampling information. The same target object can be passed to either API shown above. The full research runner is intentionally not part of the public package; the compact measured table used by this notebook is versioned beside it.
 
