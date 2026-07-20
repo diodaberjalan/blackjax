@@ -364,7 +364,7 @@ pd.Series({
 # result.info.target_evaluations # all three stages
 ```
 
-## 4. Recover the original 10D Gaussian-mixture example
+## 4. Run the 10D Gaussian Mixture Model benchmark
 
 The 10D experiment defines the target and analytic reference, configures both
 algorithms, runs them, and compares their fresh results. The default settings
@@ -373,22 +373,25 @@ without repeating a completed run.
 
 ### Step 1 — Define the target and its reference log-evidence
 
-The original ParisMC example is an equal mixture of ten narrow Gaussian components in ten dimensions. ParisMC samples a unit cube, so the physical box $[-0.2, 1.2]^{10}$ is mapped to $[0, 1]^{10}$. The analytic integral provides a direct check of the reported `log_evidence`.
+The target has the ten mode centres, curvature, and prior transform used by the
+ParisMC 10D multimodal example. It is an equal mixture of ten narrow Gaussian
+components. The physical box $[-0.2, 1.2]^{10}$ is mapped to the unit cube. The
+analytic finite-box integral provides the reference `log_evidence`.
 
 ```{code-cell}
 from types import SimpleNamespace
 
 original_modes_physical = np.array([
-    [0.778, 0.783, 0.323, 0.901, 0.958, 0.497, 0.255, 0.300, 0.824, 0.892],
-    [0.451, 0.472, 0.317, 0.140, 0.966, 0.495, 0.042, 0.970, 0.854, 0.332],
-    [0.110, 0.882, 0.880, 0.942, 0.650, 0.378, 0.875, 0.197, 0.132, 0.980],
-    [0.495, 0.774, 0.295, 0.119, 0.847, 0.502, 0.123, 0.368, 0.053, 0.653],
-    [0.415, 0.025, 0.710, 0.924, 0.892, 0.301, 0.531, 0.833, 0.023, 0.597],
-    [0.219, 0.230, 0.220, 0.302, 0.660, 0.109, 0.368, 0.151, 0.810, 0.328],
-    [0.148, 0.476, 0.328, 0.076, 0.633, 0.211, 0.106, 0.867, 0.618, 0.102],
-    [0.122, 0.163, 0.233, 0.515, 0.743, 0.054, 0.365, 0.367, 0.076, 0.560],
-    [0.489, 0.467, 0.719, 0.627, 0.948, 0.992, 0.711, 0.167, 0.384, 0.910],
-    [0.684, 0.344, 0.610, 0.239, 0.286, 0.337, 0.792, 0.675, 0.848, 0.565],
+    [0.85, 0.05, 0.85, 0.65, 0.05, 0.45, 0.55, 0.85, 0.45, 0.65],
+    [0.45, 0.75, 0.25, 0.35, 0.45, 0.95, 0.45, 0.65, 0.95, 0.85],
+    [0.05, 0.95, 0.35, 0.15, 0.95, 0.75, 0.65, 0.25, 0.25, 0.35],
+    [0.15, 0.65, 0.55, 0.05, 0.55, 0.25, 0.25, 0.95, 0.15, 0.75],
+    [0.95, 0.45, 0.15, 0.25, 0.15, 0.35, 0.85, 0.45, 0.65, 0.55],
+    [0.65, 0.55, 0.75, 0.95, 0.35, 0.55, 0.05, 0.75, 0.75, 0.25],
+    [0.35, 0.35, 0.95, 0.55, 0.65, 0.15, 0.35, 0.55, 0.05, 0.95],
+    [0.75, 0.15, 0.05, 0.85, 0.85, 0.85, 0.75, 0.15, 0.55, 0.05],
+    [0.55, 0.25, 0.45, 0.45, 0.25, 0.05, 0.15, 0.05, 0.35, 0.45],
+    [0.25, 0.85, 0.65, 0.75, 0.75, 0.65, 0.95, 0.35, 0.85, 0.15],
 ])
 original_modes_unit = (original_modes_physical + 0.2) / 1.4
 component_sigma = np.sqrt(1.0 / 800.0)
@@ -527,18 +530,18 @@ corner_plot(reference_result, "Reference mixture: first four dimensions");
 
 #### Step 2a — Configure original ParisMC
 
-The original configuration uses dimension scaling and `single` merge behavior.
-The effective values are shown below. Increasing
+The configuration uses 100 seeds, 100,000 LHS points, and `single` merging.
+Increasing
 `gamma` moves more work into parallel proposals per sequential iteration;
 `max_iterations` is only a safety cap because the run checks convergence.
 
 ```{code-cell}
 # -------- USER-ADJUSTABLE ORIGINAL PARISMC SETTINGS --------
 original_10d_num_seeds = 100            # Increase if modes are missed.
-original_10d_max_iterations = 11_148    # Reduce to cap sequential runtime.
+original_10d_max_iterations = 10_000    # Reduce to cap sequential runtime.
 original_10d_parallel_proposals = 100  # More work per sequential iteration.
 original_10d_lhs_points = 100_000      # Increase if initialization misses modes.
-original_10d_initial_covariance = (component_sigma / 1.4) ** 2  # Initial proposal scale.
+original_10d_initial_covariance = 0.01**2  # Initial proposal covariance.
 # -----------------------------------------------------------
 
 original_10d_config = {
@@ -573,7 +576,7 @@ pd.Series({
 #### Step 2b — Run original ParisMC now
 
 Execute this cell with the stopping rule shown above. The progress bar shows
-the 11,148-iteration safety cap, but
+the 10,000-iteration safety cap, but
 the run stops after eight consecutive `dlogZ <= 0.01` checks following the
 200-iteration warmup. The fresh result is cached only after completion.
 
@@ -581,7 +584,7 @@ the run stops after eight consecutive `dlogZ <= 0.01` checks following the
 # ---------------- USER RUN CONTROL ----------------
 RUN_ORIGINAL_10D = True  # Set False only when intentionally reusing the cache.
 # --------------------------------------------------
-ORIGINAL_CACHE = Path("parismc_original_latest_benchmark_v2_10d.npz")
+ORIGINAL_CACHE = Path("parismc_original_gmm10_v3.npz")
 original_10d_result = None
 
 if RUN_ORIGINAL_10D:
@@ -682,7 +685,7 @@ Execute this cell to run the complete TRD workflow: tempered initialization, Par
 # ---------------- USER RUN CONTROL ----------------
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
 # --------------------------------------------------
-TRD_CACHE = Path("parismc_trd_standard18_v11_10d.npz")
+TRD_CACHE = Path("parismc_trd_gmm10_v12.npz")
 trd_10d_result = None
 
 if RUN_TRD_10D:

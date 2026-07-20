@@ -19,6 +19,17 @@ Proposals outside the unit cube are rejected. Supply
 `external_seed_covariances` with shape
 `(n_seed, ndim, ndim)` when each process needs a distinct initial covariance.
 
+## 10D Gaussian Mixture Model benchmark
+
+The 10D target contains ten equally weighted narrow Gaussian components in the
+physical box $[-0.2, 1.2]^{10}$. Its configuration uses 100 seeds, 100,000 LHS
+points, a 1,000-sample weight window, a 1,000-attempt proposal limit, and
+covariance updates every 100 iterations. The finite-box integral and component
+locations provide direct evidence and mode-coverage checks.
+
+See {doc}`examples/parismc` for the target definition, live ParisMC and TRD
+runs, evidence traces, mode allocation, and corner plots.
+
 ## Core algorithm
 
 Each active process owns a sample-centred Gaussian mixture. A mixture component
