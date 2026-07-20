@@ -145,6 +145,19 @@ for iteration in range(50):
     trace.append((iteration + 1, float(info.logZ), int(info.alive_count)))
 trace = pd.DataFrame(trace, columns=["iteration", "logZ", "live processes"])
 
+
+def plot_alive_processes(axis, values, title="Alive processes"):
+    values = np.asarray(values)
+    iterations = np.arange(1, len(values) + 1)
+    axis.step(iterations, values, where="post", color="#2ca02c", linewidth=2)
+    if len(values):
+        axis.set_ylim(
+            bottom=max(0, float(np.min(values)) - 2),
+            top=max(12, float(np.max(values)) + 5),
+        )
+    axis.set(xlabel="iteration", ylabel="n_live", title=title)
+    axis.grid(alpha=0.2)
+
 # The full result is an independent fixed-length run. Nothing is printed or
 # transferred to the host inside this loop.
 key = jax.random.key(42)
@@ -177,8 +190,7 @@ axes[0].axhline(reference_logz, color="black", linestyle="--", label="analytic")
 axes[0].set(xlabel="iteration", ylabel="log Z", title="Evidence")
 axes[0].legend()
 
-axes[1].plot(trace.iteration, trace["live processes"])
-axes[1].set(xlabel="iteration", ylabel="live processes", title="Process evolution")
+plot_alive_processes(axes[1], trace["live processes"])
 
 axes[2].hist2d(samples[:, 0], samples[:, 1], bins=45, weights=weights, density=True)
 axes[2].scatter(mixture_means[:, 0], mixture_means[:, 1], marker="x", color="red")
@@ -585,7 +597,8 @@ pd.Series({
 #### Step 2b — Inspect a short original ParisMC evolution
 
 The short run records evidence and live-process counts for plotting. It is not
-used as the benchmark result.
+used as the benchmark result. The live count changes only when processes
+merge, so its diagnostic is a step plot; a flat section is expected.
 
 ```{code-cell}
 def run_original_diagnostic(logdensity, ndim, config, rng_key, num_steps=50):
@@ -615,8 +628,7 @@ fig, axes = plt.subplots(1, 2, figsize=(10, 3))
 axes[0].plot(original_10d_diagnostic_trace)
 axes[0].axhline(paper_target.reference_logz, color="black", linestyle="--")
 axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
-axes[1].plot(original_10d_alive_trace)
-axes[1].set(xlabel="ParisMC iteration", ylabel="live processes", title="Process evolution")
+plot_alive_processes(axes[1], original_10d_alive_trace)
 plt.tight_layout()
 plt.show()
 ```
@@ -733,8 +745,7 @@ fig, axes = plt.subplots(1, 2, figsize=(10, 3))
 axes[0].plot(np.asarray(trd_10d_diagnostic.info.log_evidence_trace))
 axes[0].axhline(paper_target.reference_logz, color="black", linestyle="--")
 axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
-axes[1].plot(np.asarray(trd_10d_diagnostic.info.alive_process_trace))
-axes[1].set(xlabel="ParisMC iteration", ylabel="live processes", title="Process evolution")
+plot_alive_processes(axes[1], trd_10d_diagnostic.info.alive_process_trace)
 plt.tight_layout()
 plt.show()
 ```
@@ -954,13 +965,15 @@ fig, axes = plt.subplots(2, 2, figsize=(10, 6), sharex=True)
 axes[0, 0].plot(complex20_original_logz_trace)
 axes[0, 0].axhline(complex20_target.reference_logz, color="black", linestyle="--")
 axes[0, 0].set(ylabel="log Z", title="Original ParisMC")
-axes[0, 1].plot(complex20_original_alive_trace)
-axes[0, 1].set(ylabel="live processes", title="Original ParisMC")
+plot_alive_processes(axes[0, 1], complex20_original_alive_trace, "Original: alive processes")
 axes[1, 0].plot(np.asarray(complex20_diagnostic.info.log_evidence_trace))
 axes[1, 0].axhline(complex20_target.reference_logz, color="black", linestyle="--")
 axes[1, 0].set(xlabel="ParisMC iteration", ylabel="log Z", title="TRD")
-axes[1, 1].plot(np.asarray(complex20_diagnostic.info.alive_process_trace))
-axes[1, 1].set(xlabel="ParisMC iteration", ylabel="live processes", title="TRD")
+plot_alive_processes(
+    axes[1, 1],
+    complex20_diagnostic.info.alive_process_trace,
+    "TRD: alive processes",
+)
 plt.tight_layout()
 plt.show()
 ```
@@ -1182,13 +1195,15 @@ fig, axes = plt.subplots(2, 2, figsize=(10, 6), sharex=True)
 axes[0, 0].plot(chirp_original_logz_trace)
 axes[0, 0].axhline(chirp_target.reference_logz, color="black", linestyle="--")
 axes[0, 0].set(ylabel="log Z", title="Original ParisMC")
-axes[0, 1].plot(chirp_original_alive_trace)
-axes[0, 1].set(ylabel="live processes", title="Original ParisMC")
+plot_alive_processes(axes[0, 1], chirp_original_alive_trace, "Original: alive processes")
 axes[1, 0].plot(np.asarray(chirp_diagnostic.info.log_evidence_trace))
 axes[1, 0].axhline(chirp_target.reference_logz, color="black", linestyle="--")
 axes[1, 0].set(xlabel="ParisMC iteration", ylabel="log Z", title="TRD")
-axes[1, 1].plot(np.asarray(chirp_diagnostic.info.alive_process_trace))
-axes[1, 1].set(xlabel="ParisMC iteration", ylabel="live processes", title="TRD")
+plot_alive_processes(
+    axes[1, 1],
+    chirp_diagnostic.info.alive_process_trace,
+    "TRD: alive processes",
+)
 plt.tight_layout()
 plt.show()
 ```
