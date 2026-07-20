@@ -759,57 +759,47 @@ if original_10d_result is not None and trd_10d_result is not None:
     plt.show()
 ```
 
-## 5. Run a correlated Gaussian in 20 dimensions
+## 5. Run the four-mode Complex 20D target
 
-This second live example removes mode discovery and instead tests whether the
-sampler preserves a dense, non-axis-aligned covariance. The target is the
-versioned `Correlated Gaussian 20D` benchmark. Its reference evidence accounts
-for truncation by the unit cube.
+This second live example tests discovery and posterior allocation across four
+narrow Gaussian modes in 20 dimensions. The target is the versioned
+`Complex 20D` benchmark and has an analytic finite-cube reference evidence.
 
 ```{code-cell}
 from benchmarks.parismc_modes.targets import make_targets
 
 targets_by_name = {target.name: target for target in make_targets(reference_samples=2**12)}
-corr20_target = targets_by_name["Correlated Gaussian 20D"]
-corr20_reference_cov = np.asarray(corr20_target.true_cov)
+complex20_target = targets_by_name["Complex 20D"]
+complex20_reference_result = SimpleNamespace(
+    samples=complex20_target.reference_sampler(12_000),
+    weights=np.full(12_000, 1.0 / 12_000),
+)
 
 pd.Series({
-    "dimension": corr20_target.ndim,
-    "reference log Z": corr20_target.reference_logz,
-    "largest absolute correlation": np.max(np.abs(
-        corr20_reference_cov / np.sqrt(np.outer(np.diag(corr20_reference_cov), np.diag(corr20_reference_cov)))
-        - np.eye(corr20_target.ndim)
-    )),
+    "dimension": complex20_target.ndim,
+    "reference log Z": complex20_target.reference_logz,
+    "known modes": len(complex20_target.modes),
 })
 ```
 
 The original configuration comes from the public dimension-scaled helper. The
-TRD configuration is explicit; its tempered seed diversity is retained even
-though this target has one connected mode.
+TRD configuration is explicit and uses tempered seed diversity to retain all
+four separated regions.
 
-The first cached original run stopped incorrectly at iteration 209 and had a
-log-evidence error of 1.73 nats. For this 20D geometry the adjusted original
-run uses 50 parallel seeds, defers distance merging until after the run, and
-sets its iteration cap from the TRD evaluation budget. Convergence is checked
-only when ParisMC has produced a fresh evidence update.
+For this target, keep the dimension-scaled original configuration intact. This
+makes the comparison show the public original workflow rather than a
+target-specific evaluation-matched variant. Convergence is checked only when
+ParisMC has produced a fresh evidence update.
 
 ```{code-cell}
-corr20_original_config = blackjax.parismc.original_recommended_config(
-    corr20_target.ndim,
-    expected_num_modes=1,
-    init_cov_scale=0.025,
+complex20_original_config = blackjax.parismc.original_recommended_config(
+    complex20_target.ndim,
+    expected_num_modes=4,
+    init_cov_scale=0.0064,
 )
-corr20_original_config.update(
-    n_seed=50,
-    lhs_num=100_000,
-    max_iterations=18_568,
-    merge_strategy="distance",
-    merge_dist=0.5,
-    merge_interval=18_569,  # retain all parallel processes for this run
-)
-corr20_original_stop = {"threshold": 0.01, "warmup": 1_000, "patience": 8}
+complex20_original_stop = {"threshold": 0.01, "warmup": 1_000, "patience": 8}
 
-corr20_trd_config = blackjax.parismc.TRDConfig(
+complex20_trd_config = blackjax.parismc.TRDConfig(
     n_seed=100,
     max_iterations=13_083,
     gamma=100,
@@ -855,12 +845,12 @@ corr20_trd_config = blackjax.parismc.TRDConfig(
     ),
 )
 
-display(pd.Series(corr20_original_config, name="Original ParisMC"))
+display(pd.Series(complex20_original_config, name="Original ParisMC"))
 display(pd.Series({
-    "tempered particles": corr20_trd_config.tempered.num_particles,
-    "ParisMC maximum iterations": corr20_trd_config.max_iterations,
-    "merge strategy": corr20_trd_config.merge_strategy,
-    "merge interval": corr20_trd_config.merge_interval,
+    "tempered particles": complex20_trd_config.tempered.num_particles,
+    "ParisMC maximum iterations": complex20_trd_config.max_iterations,
+    "merge strategy": complex20_trd_config.merge_strategy,
+    "merge interval": complex20_trd_config.merge_interval,
 }, name="TRD-ParisMC"))
 ```
 
@@ -868,171 +858,161 @@ Run both workflows. These are independent live calculations and use separate
 cache files.
 
 ```{code-cell}
-RUN_CORR20 = True
-CORR20_ORIGINAL_CACHE = Path("parismc_original_corr20_parallel_v2.npz")
-CORR20_TRD_CACHE = Path("parismc_trd_corr20_v1.npz")
+RUN_COMPLEX20 = True
+COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v1.npz")
+COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_v1.npz")
 
-if RUN_CORR20:
-    corr20_progress_bars = {}
+if RUN_COMPLEX20:
+    complex20_progress_bars = {}
 
-    def show_corr20_progress(phase, completed, total):
-        if phase not in corr20_progress_bars:
-            corr20_progress_bars[phase] = tqdm(total=total, desc=f"Correlated 20D {phase}")
-        bar = corr20_progress_bars[phase]
+    def show_complex20_progress(phase, completed, total):
+        if phase not in complex20_progress_bars:
+            complex20_progress_bars[phase] = tqdm(total=total, desc=f"Complex 20D {phase}")
+        bar = complex20_progress_bars[phase]
         bar.total = total
         bar.update(max(0, completed - bar.n))
         if completed >= total:
             bar.close()
 
-    corr20_original_algorithm = blackjax.parismc(
-        corr20_target.logdensity, **corr20_original_config
+    complex20_original_algorithm = blackjax.parismc(
+        complex20_target.logdensity, **complex20_original_config
     )
-    corr20_key = jax.random.key(20260725)
-    corr20_key, corr20_init_key = jax.random.split(corr20_key)
-    corr20_state = corr20_original_algorithm.init(
-        jnp.full(corr20_target.ndim, 0.5), corr20_init_key
+    complex20_key = jax.random.key(20260725)
+    complex20_key, complex20_init_key = jax.random.split(complex20_key)
+    complex20_state = complex20_original_algorithm.init(
+        jnp.full(complex20_target.ndim, 0.5), complex20_init_key
     )
-    corr20_step = jax.jit(corr20_original_algorithm.step)
-    corr20_trace = []
-    corr20_stable = 0
-    corr20_last_logz_iteration = -1
+    complex20_step = jax.jit(complex20_original_algorithm.step)
+    complex20_trace = []
+    complex20_stable = 0
+    complex20_last_logz_iteration = -1
     for iteration in trange(
-        corr20_original_config["max_iterations"], desc="Original ParisMC correlated 20D"
+        complex20_original_config["max_iterations"], desc="Original ParisMC Complex 20D"
     ):
-        corr20_key, corr20_step_key = jax.random.split(corr20_key)
-        corr20_state, corr20_info = corr20_step(corr20_step_key, corr20_state)
-        corr20_trace.append(corr20_info.logZ)
-        fresh_logz = int(corr20_state.last_logZ_iter) > corr20_last_logz_iteration
+        complex20_key, complex20_step_key = jax.random.split(complex20_key)
+        complex20_state, complex20_info = complex20_step(complex20_step_key, complex20_state)
+        complex20_trace.append(complex20_info.logZ)
+        fresh_logz = int(complex20_state.last_logZ_iter) > complex20_last_logz_iteration
         if fresh_logz:
-            corr20_last_logz_iteration = int(corr20_state.last_logZ_iter)
-        if fresh_logz and iteration + 1 >= corr20_original_stop["warmup"]:
-            corr20_stable = (
-                corr20_stable + 1
-                if float(corr20_info.dlogZ) <= corr20_original_stop["threshold"]
+            complex20_last_logz_iteration = int(complex20_state.last_logZ_iter)
+        if fresh_logz and iteration + 1 >= complex20_original_stop["warmup"]:
+            complex20_stable = (
+                complex20_stable + 1
+                if float(complex20_info.dlogZ) <= complex20_original_stop["threshold"]
                 else 0
             )
-            if corr20_stable >= corr20_original_stop["patience"]:
+            if complex20_stable >= complex20_original_stop["patience"]:
                 break
-    corr20_original_samples, corr20_original_weights = blackjax.parismc.weighted_samples(
-        corr20_state
+    complex20_original_samples, complex20_original_weights = blackjax.parismc.weighted_samples(
+        complex20_state
     )
-    corr20_original_result = SimpleNamespace(
-        samples=corr20_original_samples,
-        weights=corr20_original_weights,
-        log_evidence=corr20_info.logZ,
-        total_target_evaluations=corr20_state.total_evals,
-        log_evidence_trace=jnp.asarray(corr20_trace),
+    complex20_original_result = SimpleNamespace(
+        samples=complex20_original_samples,
+        weights=complex20_original_weights,
+        log_evidence=complex20_info.logZ,
+        total_target_evaluations=complex20_state.total_evals,
+        log_evidence_trace=jnp.asarray(complex20_trace),
     )
     np.savez_compressed(
-        CORR20_ORIGINAL_CACHE,
-        samples=np.asarray(corr20_original_result.samples),
-        weights=np.asarray(corr20_original_result.weights),
-        log_evidence=float(corr20_original_result.log_evidence),
-        total_target_evaluations=int(corr20_original_result.total_target_evaluations),
-        log_evidence_trace=np.asarray(corr20_original_result.log_evidence_trace),
+        COMPLEX20_ORIGINAL_CACHE,
+        samples=np.asarray(complex20_original_result.samples),
+        weights=np.asarray(complex20_original_result.weights),
+        log_evidence=float(complex20_original_result.log_evidence),
+        total_target_evaluations=int(complex20_original_result.total_target_evaluations),
+        log_evidence_trace=np.asarray(complex20_original_result.log_evidence_trace),
     )
 
-    corr20_workflow = blackjax.parismc.trd(
-        corr20_target.logdensity, corr20_target.ndim, config=corr20_trd_config
+    complex20_workflow = blackjax.parismc.trd(
+        complex20_target.logdensity, complex20_target.ndim, config=complex20_trd_config
     ).run(
         jax.random.key(20260726),
-        jnp.full(corr20_target.ndim, 0.5),
-        progress_fn=show_corr20_progress,
+        jnp.full(complex20_target.ndim, 0.5),
+        progress_fn=show_complex20_progress,
     )
-    corr20_trd_result = SimpleNamespace(
-        samples=corr20_workflow.samples,
-        weights=corr20_workflow.weights,
-        log_evidence=corr20_workflow.info.log_evidence,
-        total_target_evaluations=corr20_workflow.info.target_evaluations,
-        log_evidence_trace=corr20_workflow.info.log_evidence_trace,
+    complex20_trd_result = SimpleNamespace(
+        samples=complex20_workflow.samples,
+        weights=complex20_workflow.weights,
+        log_evidence=complex20_workflow.info.log_evidence,
+        total_target_evaluations=complex20_workflow.info.target_evaluations,
+        log_evidence_trace=complex20_workflow.info.log_evidence_trace,
     )
     np.savez_compressed(
-        CORR20_TRD_CACHE,
-        samples=np.asarray(corr20_trd_result.samples),
-        weights=np.asarray(corr20_trd_result.weights),
-        log_evidence=float(corr20_trd_result.log_evidence),
-        total_target_evaluations=int(corr20_trd_result.total_target_evaluations),
-        log_evidence_trace=np.asarray(corr20_trd_result.log_evidence_trace),
+        COMPLEX20_TRD_CACHE,
+        samples=np.asarray(complex20_trd_result.samples),
+        weights=np.asarray(complex20_trd_result.weights),
+        log_evidence=float(complex20_trd_result.log_evidence),
+        total_target_evaluations=int(complex20_trd_result.total_target_evaluations),
+        log_evidence_trace=np.asarray(complex20_trd_result.log_evidence_trace),
     )
 else:
-    original_cached = np.load(CORR20_ORIGINAL_CACHE)
-    trd_cached = np.load(CORR20_TRD_CACHE)
-    corr20_original_result = SimpleNamespace(
+    original_cached = np.load(COMPLEX20_ORIGINAL_CACHE)
+    trd_cached = np.load(COMPLEX20_TRD_CACHE)
+    complex20_original_result = SimpleNamespace(
         **{name: original_cached[name] for name in original_cached.files}
     )
-    corr20_trd_result = SimpleNamespace(
+    complex20_trd_result = SimpleNamespace(
         **{name: trd_cached[name] for name in trd_cached.files}
     )
 ```
 
-The diagnostic below checks evidence and the first four dimensions directly,
-then compares correlation matrices across all 20 dimensions. The reference
-covariance is the untruncated Gaussian covariance, so the correlation error is
-an informative geometric diagnostic rather than an exact finite-cube identity.
+The diagnostic below checks evidence, posterior allocation across the four
+known modes, and the first four dimensions against direct reference draws.
 
 ```{code-cell}
-def weighted_covariance(result):
+def complex20_mode_masses(result):
     samples, weights = normalized_sample_view(result)
-    mean = np.sum(weights[:, None] * samples, axis=0)
-    centered = samples - mean
-    return np.einsum("n,ni,nj->ij", weights, centered, centered)
+    nearest = np.argmin(
+        np.sum((samples[:, None, :] - complex20_target.modes[None, :, :]) ** 2, axis=2),
+        axis=1,
+    )
+    return np.bincount(nearest, weights=weights, minlength=len(complex20_target.modes))
 
 
-def correlation(covariance):
-    scale = np.sqrt(np.maximum(np.diag(covariance), 1e-16))
-    return covariance / np.outer(scale, scale)
-
-
-corr20_rows = []
+complex20_rows = []
 for label, result in {
-    "Original ParisMC": corr20_original_result,
-    "TRD-ParisMC": corr20_trd_result,
+    "Original ParisMC": complex20_original_result,
+    "TRD-ParisMC": complex20_trd_result,
 }.items():
-    estimated_correlation = correlation(weighted_covariance(result))
-    reference_correlation = correlation(corr20_reference_cov)
-    corr20_rows.append({
+    masses = complex20_mode_masses(result)
+    complex20_rows.append({
         "method": label,
         "log Z": float(result.log_evidence),
-        "absolute log Z error": abs(float(result.log_evidence) - corr20_target.reference_logz),
+        "absolute log Z error": abs(float(result.log_evidence) - complex20_target.reference_logz),
         "target evaluations": int(result.total_target_evaluations),
-        "correlation RMSE": float(np.sqrt(np.mean((estimated_correlation - reference_correlation) ** 2))),
+        "covered modes above 1%": int(np.sum(masses > 0.01)),
+        "mode-mass L1 error": float(np.sum(np.abs(masses - 0.25))),
     })
-display(pd.DataFrame(corr20_rows).set_index("method"))
+display(pd.DataFrame(complex20_rows).set_index("method"))
 
-corr20_tradeoff = pd.DataFrame(corr20_rows)
+complex20_tradeoff = pd.DataFrame(complex20_rows)
 fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-for _, row in corr20_tradeoff.iterrows():
+for _, row in complex20_tradeoff.iterrows():
     axes[0].scatter(row["target evaluations"], row["absolute log Z error"], s=70, label=row["method"])
-    axes[1].scatter(row["target evaluations"], row["correlation RMSE"], s=70, label=row["method"])
+    axes[1].scatter(row["target evaluations"], row["mode-mass L1 error"], s=70, label=row["method"])
 axes[0].set(xlabel="target evaluations", ylabel="absolute log Z error", yscale="log", title="Evidence accuracy")
-axes[1].set(xlabel="target evaluations", ylabel="correlation RMSE", title="Joint-geometry accuracy")
+axes[1].set(xlabel="target evaluations", ylabel="mode-mass L1 error", title="Posterior allocation accuracy")
 for axis in axes:
     axis.grid(alpha=0.2)
     axis.legend()
-fig.suptitle("Correlated Gaussian 20D: cost versus accuracy")
+fig.suptitle("Complex 20D: cost versus accuracy")
 fig.tight_layout()
 
 comparison_corner_plot(
     {
-        "Original ParisMC": corr20_original_result,
-        "TRD-ParisMC": corr20_trd_result,
+        "Reference": complex20_reference_result,
+        "Original ParisMC": complex20_original_result,
+        "TRD-ParisMC": complex20_trd_result,
     },
-    "Correlated Gaussian 20D: first four dimensions",
+    "Complex 20D: first four dimensions",
 )
 
-fig, axes = plt.subplots(1, 3, figsize=(14, 4))
-matrices = [
-    correlation(corr20_reference_cov),
-    correlation(weighted_covariance(corr20_original_result)),
-    correlation(weighted_covariance(corr20_trd_result)),
-]
-for axis, matrix, title in zip(
-    axes, matrices, ["Reference", "Original ParisMC", "TRD-ParisMC"]
-):
-    image = axis.imshow(matrix, vmin=-1, vmax=1, cmap="coolwarm")
-    axis.set_title(title)
-    axis.set(xlabel="dimension", ylabel="dimension")
-fig.colorbar(image, ax=axes, shrink=0.8, label="correlation")
+mass_table = pd.DataFrame({
+    "Reference": complex20_mode_masses(complex20_reference_result),
+    "Original ParisMC": complex20_mode_masses(complex20_original_result),
+    "TRD-ParisMC": complex20_mode_masses(complex20_trd_result),
+})
+mass_table.plot.bar(figsize=(9, 4), ylabel="posterior mass", xlabel="mode", title="Complex 20D mode allocation")
+plt.axhline(0.25, color="black", linestyle="--", linewidth=1)
 plt.show()
 ```
 
