@@ -16,7 +16,7 @@ BlackJAX provides the original ParisMC algorithm and the TRD extension. The
 examples report posterior geometry, mode allocation, log-evidence, and
 target-evaluation cost on analytic targets.
 
-- `blackjax.parismc(...)` runs the algorithm from the original ParisMC project.
+- `blackjax.parismc(...)` runs the original ParisMC algorithm.
 - `blackjax.parismc.trd(...)` wraps ParisMC with tempered initialization and a relaxed defensive-importance-sampling finalizer.
 
 The 2D example has an exact reference. The 10D mixture, Complex 20D target,
@@ -27,18 +27,22 @@ Configuration cells use three labels:
 
 - `USER-ADJUSTABLE SETTINGS`: routine controls that may be changed;
 - `REPLACE WITH YOUR MODEL`: target-specific definitions; and
-- `Benchmark ... keep unchanged`: fixed values used to reproduce a comparison.
+- `FIXED COMPARISON SETTINGS`: values held constant for the reported comparison.
 
 `USER RUN CONTROL` selects a fresh run or cache reuse and does not change the
 sampling algorithm.
 
 ## Original ParisMC reference
 
-This implementation follows the public [PARIS Monte Carlo repository](https://github.com/mx-Liu123/parismc) and its [Python package](https://pypi.org/project/parismc/). PARIS stands for **Parallel Adaptive Reweighting Importance Sampling**. If you use the original method, cite:
+PARIS stands for **Parallel Adaptive Reweighting Importance Sampling**. The
+method is available as [source code](https://github.com/mx-Liu123/parismc) and a
+[Python package](https://pypi.org/project/parismc/). If you use the original
+method, cite:
 
 > Miaoxin Liu and Alvin J. K. Chua (2025), *Parallel Adaptive Reweighting Importance Sampling (PARIS)*, https://github.com/mx-Liu123/parismc.
 
-The settings in the first example come from that project. BlackJAX provides the same sampling step through its standard `init` and `step` API. TRD is an extension in this repository, not part of the original ParisMC package.
+BlackJAX provides ParisMC through its standard `init` and `step` API. TRD adds
+tempered initialization and posterior finalization.
 
 ```{code-cell}
 from dataclasses import replace
@@ -55,7 +59,7 @@ from tqdm.auto import tqdm, trange
 REPO = Path.cwd().resolve()
 while REPO != REPO.parent and not (REPO / 'benchmarks' / 'parismc_modes').exists():
     REPO = REPO.parent
-assert (REPO / 'benchmarks' / 'parismc_modes').exists(), 'Run this notebook inside the repository.'
+assert (REPO / 'benchmarks' / 'parismc_modes').exists(), 'Run from the BlackJAX source tree.'
 sys.path.insert(0, str(REPO))
 
 import blackjax
@@ -66,9 +70,11 @@ print('JAX device:', jax.devices()[0])
 
 ## 1. Run original ParisMC on a separated mixture
 
-A separated two-dimensional mixture makes the algorithm's job visible: it must discover both regions, assign them comparable posterior mass, and recover the integral over the unit square. We start from the original repository controls, then increase only the number of seeds, initial candidates, and iterations enough to make this small demonstration repeatable.
+A separated two-dimensional mixture makes the algorithm's job visible: it must discover both regions, assign them comparable posterior mass, and recover the integral over the unit square.
 
 `original_corrected_config` returns an ordinary dictionary, so every effective setting remains inspectable and editable. BlackJAX rejects proposed points outside the unit cube; this is a correctness fix relative to the original implementation.
+Section 2 lists additional ParisMC controls; this first run changes only the
+four controls needed for the 2D target.
 
 ```{code-cell}
 NDIM = 2
@@ -192,7 +198,12 @@ pd.Series({
 
 For your own problem, provide a scalar JAX-compatible log density on `[0, 1]^d`. Transform physical parameters to the unit cube and include the corresponding Jacobian unless it is already represented by your prior transform.
 
-For a larger problem, `original_recommended_config` applies the dimension and expected-mode guidance from the original project. It returns an ordinary dictionary, making the effective configuration easy to inspect, serialize, and override before constructing the algorithm.
+For a larger problem, `original_recommended_config` scales the configuration
+with dimension and expected mode count. It returns an ordinary dictionary that
+can be inspected, serialized, and updated before constructing the algorithm.
+
+Set `expected_num_modes`, `mode_fraction`, and `initial_covariance` from prior
+knowledge when available. Leave the additional settings unchanged initially.
 
 ```{code-cell}
 # ---------------- REPLACE WITH YOUR MODEL ----------------
@@ -206,12 +217,37 @@ def logdensity(x):
     return jnp.where(inside, log_likelihood, -jnp.inf)
 # ---------------------------------------------------------
 
-# -------- USER-ADJUSTABLE ORIGINAL PARISMC SETTING --------
-expected_num_modes = 1  # Approximate number of separated regions, if known.
+# -------- USER-ADJUSTABLE ORIGINAL PARISMC SETTINGS --------
+expected_num_modes = 1       # Approximate separated regions, if known.
+mode_fraction = None         # Smallest mode's prior-volume fraction, if known.
+initial_covariance = None    # Covariance scale; None uses dimension guidance.
 # -----------------------------------------------------------
 config = blackjax.parismc.original_recommended_config(
-    ndim, expected_num_modes=expected_num_modes
+    ndim,
+    expected_num_modes=expected_num_modes,
+    mode_fraction=mode_fraction,
+    init_cov_scale=initial_covariance,
 )
+
+# ---------------- ADDITIONAL PARISMC SETTINGS --------------
+# Leave unchanged initially; adjust from the diagnostics described below.
+config.update(
+    n_seed=config["n_seed"],             # Parallel adaptive processes.
+    lhs_num=config["lhs_num"],           # Global initialization candidates.
+    max_iterations=config["max_iterations"],  # Sequential safety cap.
+    alpha=1_000,                         # Recent samples in the weight window.
+    trail_size=1_000,                    # Maximum proposal attempts per step.
+    gamma=100,                           # Covariance-update interval.
+    init_cov_scale=config["init_cov_scale"],  # Initial proposal covariance.
+    seed_selection="top_density",        # Original LHS seed selection.
+    merge_strategy="single",             # Original cross-weight merge rule.
+    evidence_fraction=0.5,               # Latter half of each history for logZ.
+    boundary_limiting=True,              # Enforce the unit-cube boundary.
+    use_beta=True,                       # Boundary-truncation correction.
+    integral_num=100_000,                # MC draws for beta estimation.
+    cov_jitter=1e-10,                    # Covariance numerical regularization.
+)
+# -----------------------------------------------------------
 paris = blackjax.parismc(logdensity, **config)
 state = paris.init(mean, jax.random.key(1))
 print('The same init/step loop shown above advances this state.')
@@ -230,8 +266,8 @@ The original method can work well by itself, as the analytic example demonstrate
 
 The later comparison also gives original ParisMC approximately the same number of target evaluations as TRD. This checks whether an observed improvement comes from the workflow or simply from spending more likelihood evaluations.
 
-`trd_config(ndim)` returns the standard dimension-scaled configuration used by
-the completed 18-target benchmark. It sets particle count, ParisMC history,
+`trd_config(ndim)` returns the standard dimension-scaled configuration. It sets
+particle count, ParisMC history,
 iteration limits, seed selection, merging, and finalization from `ndim`.
 
 ```{code-cell}
@@ -489,8 +525,8 @@ corner_plot(reference_result, "Reference mixture: first four dimensions");
 
 #### Step 2a — Configure original ParisMC
 
-The original configuration uses the reference repository's dimension scaling
-and `single` merge behavior. The effective values are shown below. Increasing
+The original configuration uses dimension scaling and `single` merge behavior.
+The effective values are shown below. Increasing
 `gamma` moves more work into parallel proposals per sequential iteration;
 `max_iterations` is only a safety cap because the run checks convergence.
 
@@ -517,9 +553,11 @@ original_10d_config = {
     "boundary_limiting": True,
     "use_beta": True,
     "integral_num": 100_000,
+    "cov_jitter": 1e-10,
 }
-# Benchmark convergence rule; keep unchanged when reproducing this comparison.
+# ---------------- FIXED COMPARISON SETTINGS ----------------
 original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
+# -----------------------------------------------------------
 
 pd.Series({
     "seed particles": original_10d_config["n_seed"],
@@ -532,8 +570,8 @@ pd.Series({
 
 #### Step 2b — Run original ParisMC now
 
-Execute this cell to run the original algorithm with the latest benchmark's
-convergence rule. The progress bar shows the 11,148-iteration safety cap, but
+Execute this cell with the stopping rule shown above. The progress bar shows
+the 11,148-iteration safety cap, but
 the run stops after eight consecutive `dlogZ <= 0.01` checks following the
 200-iteration warmup. The fresh result is cached only after completion.
 
@@ -814,8 +852,9 @@ complex20_original_config = blackjax.parismc.original_recommended_config(
     expected_num_modes=complex20_expected_modes,
     init_cov_scale=complex20_initial_covariance,
 )
-# Benchmark convergence rule; keep unchanged for this comparison.
+# ---------------- FIXED COMPARISON SETTINGS ----------------
 complex20_original_stop = {"threshold": 0.01, "warmup": 1_000, "patience": 8}
+# -----------------------------------------------------------
 
 complex20_trd_config = blackjax.parismc.trd_config(complex20_target.ndim)
 # No target-specific TRD override. Section 3 contains the user-adjustable block.
@@ -1036,13 +1075,14 @@ chirp_original_config = blackjax.parismc.original_recommended_config(
     expected_num_modes=1,
     init_cov_scale=chirp_initial_covariance,
 )
-# Benchmark-fixed runtime and stopping rule for this comparison:
+# ---------------- FIXED COMPARISON SETTINGS ----------------
 chirp_original_config["max_iterations"] = 3_100
 chirp_original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
 chirp_original_stop["warmup"] = max(
     chirp_original_config["max_iterations"] + 1,
     int(chirp_original_config["alpha"]),
 )
+# -----------------------------------------------------------
 
 chirp_trd_config = blackjax.parismc.trd_config(chirp_target.ndim)
 # No target-specific TRD override. Section 3 contains the user-adjustable block.
@@ -1225,7 +1265,7 @@ comparison_corner_plot(
 
 Now look at recorded runs on targets with multiple peaks, narrow regions, or correlated parameters. Each target has three rows:
 
-1. **Original ParisMC** uses the original project's recommended settings.
+1. **Original ParisMC** uses the dimension-scaled configuration.
 2. **Evaluation-matched ParisMC** uses the original algorithm with more work assigned to parallel processes and stops near the TRD evaluation count.
 3. **TRD-ParisMC** uses the three-stage workflow described above.
 
@@ -1294,10 +1334,12 @@ pd.Series({
 
 ## Use this with your model
 
-To reproduce the original quick start, use `original_corrected_config`. For a new problem, start with `original_recommended_config` and pass the returned dictionary to `blackjax.parismc`.
+Use `original_corrected_config` for the compact configuration shown in Section
+1. For a new problem, start with `original_recommended_config` and pass the
+returned dictionary to `blackjax.parismc`.
 
-To use TRD, pass the same log-density function and an explicit
-`blackjax.parismc.TRDConfig` to `blackjax.parismc.trd`, as demonstrated above.
+For TRD, create the dimension-scaled configuration with `trd_config(ndim)`,
+apply any required overrides, and pass it to `blackjax.parismc.trd`.
 The result contains the evidence estimate, equal-weight posterior samples, the
 evaluation count, and the final ParisMC state. Start by plotting the samples
 and checking several random keys before changing individual settings.
