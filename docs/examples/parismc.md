@@ -561,7 +561,7 @@ original_10d_config = {
     "cov_jitter": 1e-10,
 }
 # ---------------- FIXED COMPARISON SETTINGS ----------------
-original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
+original_stop = {"threshold": 0.01, "interval": 1_000}
 # -----------------------------------------------------------
 
 pd.Series({
@@ -575,16 +575,15 @@ pd.Series({
 
 #### Step 2b — Run original ParisMC now
 
-Execute this cell with the stopping rule shown above. The progress bar shows
-the 10,000-iteration safety cap, but
-the run stops after eight consecutive `dlogZ <= 0.01` checks following the
-200-iteration warmup. The fresh result is cached only after completion.
+The stopping rule compares evidence estimates every 1,000 iterations. The run
+stops when the absolute change is at most `0.01`, with 10,000 iterations as the
+safety cap. The fresh result is cached only after completion.
 
 ```{code-cell}
 # ---------------- USER RUN CONTROL ----------------
 RUN_ORIGINAL_10D = True  # Set False only when intentionally reusing the cache.
 # --------------------------------------------------
-ORIGINAL_CACHE = Path("parismc_original_gmm10_v3.npz")
+ORIGINAL_CACHE = Path("parismc_original_gmm10_v4.npz")
 original_10d_result = None
 
 if RUN_ORIGINAL_10D:
@@ -597,17 +596,22 @@ if RUN_ORIGINAL_10D:
     state = original_algorithm.init(jnp.full(paper_target.ndim, 0.5), init_key)
     step = jax.jit(original_algorithm.step)
     log_evidence_trace = []
-    stable_count = 0
+    stop_log_evidence = None
     iterations = 0
     for iteration in trange(original_10d_config["max_iterations"], desc="Original ParisMC 10D"):
         key, step_key = jax.random.split(key)
         state, info = step(step_key, state)
         log_evidence_trace.append(info.logZ)
         iterations = iteration + 1
-        if iterations >= original_stop["warmup"]:
-            stable_count = stable_count + 1 if float(info.dlogZ) <= original_stop["threshold"] else 0
-            if stable_count >= original_stop["patience"]:
+        if iteration % original_stop["interval"] == 0:
+            current_stop_logz = float(info.logZ)
+            if (
+                stop_log_evidence is not None
+                and abs(current_stop_logz - stop_log_evidence)
+                <= original_stop["threshold"]
+            ):
                 break
+            stop_log_evidence = current_stop_logz
     samples, weights = blackjax.parismc.weighted_samples(state)
     original_10d_result = SimpleNamespace(
         samples=samples,
