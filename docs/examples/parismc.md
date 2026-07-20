@@ -990,7 +990,229 @@ fig.colorbar(image, ax=axes, shrink=0.8, label="correlation")
 plt.show()
 ```
 
-## 6. Compare the algorithms on hard targets
+## 6. Run the 8D chirp-mass ridge
+
+The chirp-mass benchmark is a single connected posterior represented by 24
+overlapping narrow components along a curved ridge. Recovering one high-density
+point is not sufficient: posterior draws should extend along the full ridge.
+
+```{code-cell}
+chirp_target = targets_by_name["Chirp-Mass Ridge 8D"]
+chirp_reference_samples = chirp_target.reference_sampler(12_000)
+chirp_reference_result = SimpleNamespace(
+    samples=chirp_reference_samples,
+    weights=np.full(len(chirp_reference_samples), 1.0 / len(chirp_reference_samples)),
+)
+
+chirp_original_config = blackjax.parismc.original_recommended_config(
+    chirp_target.ndim,
+    expected_num_modes=1,
+    init_cov_scale=0.0001,
+)
+chirp_original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
+
+chirp_trd_config = blackjax.parismc.TRDConfig(
+    n_seed=100,
+    max_iterations=10_838,
+    gamma=100,
+    alpha=200,
+    trail_size=2_000,
+    lhs_num=900,
+    merge_dist=0.3,
+    merge_warmup_steps=20,
+    merge_interval=1,
+    evidence_fraction=0.25,
+    merge_strategy="js",
+    convergence_threshold=0.01,
+    convergence_warmup=200,
+    convergence_patience=8,
+    reseed_enabled=True,
+    reseed_live_threshold=8,
+    reseed_stability_iterations=100,
+    reseed_num_new_seeds=100,
+    reseed_sigma=5.0,
+    tempered=blackjax.parismc.TRDTemperedConfig(
+        num_particles=1_024,  # 128 * dimension
+        num_mcmc_steps=2,
+        num_integration_steps=8,
+        max_tempering_steps=60,
+        target_ess=0.8,
+        step_size=0.03,
+        seed_diversity_radius=0.08,
+    ),
+    finalizer=blackjax.parismc.TRDFinalizerConfig(
+        num_importance_samples=None,
+        num_mcmc_chains=None,
+        num_mcmc_steps=10,
+        uniform_proposal_weight=0.01,
+        covariance_inflation=1.0,
+        global_proposal_weight=0.1,
+        use_local_laplace_covariances=True,
+        stratified_component_sampling=True,
+        systematic_resampling=True,
+        use_component_local_mcmc=True,
+        component_weight_exponent=1.0,
+        local_covariance_inflation=1.0,
+        local_covariance_jitter=1e-6,
+    ),
+)
+```
+
+```{code-cell}
+RUN_CHIRP8 = True
+CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_v1.npz")
+CHIRP_TRD_CACHE = Path("parismc_trd_chirp8_v1.npz")
+
+if RUN_CHIRP8:
+    chirp_original = blackjax.parismc(
+        chirp_target.logdensity, **chirp_original_config
+    )
+    chirp_key = jax.random.key(20260727)
+    chirp_key, chirp_init_key = jax.random.split(chirp_key)
+    chirp_state = chirp_original.init(
+        jnp.full(chirp_target.ndim, 0.5), chirp_init_key
+    )
+    chirp_step = jax.jit(chirp_original.step)
+    chirp_trace, chirp_stable = [], 0
+    for iteration in trange(
+        chirp_original_config["max_iterations"], desc="Original ParisMC chirp ridge 8D"
+    ):
+        chirp_key, chirp_step_key = jax.random.split(chirp_key)
+        chirp_state, chirp_info = chirp_step(chirp_step_key, chirp_state)
+        chirp_trace.append(chirp_info.logZ)
+        if iteration + 1 >= chirp_original_stop["warmup"]:
+            chirp_stable = (
+                chirp_stable + 1
+                if float(chirp_info.dlogZ) <= chirp_original_stop["threshold"]
+                else 0
+            )
+            if chirp_stable >= chirp_original_stop["patience"]:
+                break
+    chirp_samples, chirp_weights = blackjax.parismc.weighted_samples(chirp_state)
+    chirp_original_result = SimpleNamespace(
+        samples=chirp_samples,
+        weights=chirp_weights,
+        log_evidence=chirp_info.logZ,
+        total_target_evaluations=chirp_state.total_evals,
+        log_evidence_trace=jnp.asarray(chirp_trace),
+    )
+    np.savez_compressed(
+        CHIRP_ORIGINAL_CACHE,
+        samples=np.asarray(chirp_samples),
+        weights=np.asarray(chirp_weights),
+        log_evidence=float(chirp_info.logZ),
+        total_target_evaluations=int(chirp_state.total_evals),
+        log_evidence_trace=np.asarray(chirp_trace),
+    )
+
+    chirp_progress_bars = {}
+    def show_chirp_progress(phase, completed, total):
+        if phase not in chirp_progress_bars:
+            chirp_progress_bars[phase] = tqdm(total=total, desc=f"Chirp 8D {phase}")
+        bar = chirp_progress_bars[phase]
+        bar.total = total
+        bar.update(max(0, completed - bar.n))
+        if completed >= total:
+            bar.close()
+
+    chirp_workflow = blackjax.parismc.trd(
+        chirp_target.logdensity, chirp_target.ndim, config=chirp_trd_config
+    ).run(
+        jax.random.key(20260728),
+        jnp.full(chirp_target.ndim, 0.5),
+        progress_fn=show_chirp_progress,
+    )
+    chirp_trd_result = SimpleNamespace(
+        samples=chirp_workflow.samples,
+        weights=chirp_workflow.weights,
+        log_evidence=chirp_workflow.info.log_evidence,
+        total_target_evaluations=chirp_workflow.info.target_evaluations,
+        log_evidence_trace=chirp_workflow.info.log_evidence_trace,
+    )
+    np.savez_compressed(
+        CHIRP_TRD_CACHE,
+        samples=np.asarray(chirp_trd_result.samples),
+        weights=np.asarray(chirp_trd_result.weights),
+        log_evidence=float(chirp_trd_result.log_evidence),
+        total_target_evaluations=int(chirp_trd_result.total_target_evaluations),
+        log_evidence_trace=np.asarray(chirp_trd_result.log_evidence_trace),
+    )
+else:
+    original_cached = np.load(CHIRP_ORIGINAL_CACHE)
+    trd_cached = np.load(CHIRP_TRD_CACHE)
+    chirp_original_result = SimpleNamespace(
+        **{name: original_cached[name] for name in original_cached.files}
+    )
+    chirp_trd_result = SimpleNamespace(
+        **{name: trd_cached[name] for name in trd_cached.files}
+    )
+```
+
+Convert unit-cube coordinates back to the benchmark's physical coordinates for
+the ridge plots. The panels show the mass pair and tidal-deformability pair;
+grey draws are the known reference, not a fitted curve.
+
+```{code-cell}
+def chirp_physical(samples):
+    lower = np.asarray(chirp_target.domain_lower)
+    upper = np.asarray(chirp_target.domain_upper)
+    return lower + np.asarray(samples) * (upper - lower)
+
+
+def ridge_anchor_coverage(result, threshold=0.005):
+    samples, weights = normalized_sample_view(result)
+    anchors = np.asarray(chirp_target.modes)
+    nearest = np.argmin(
+        np.sum((samples[:, None, :] - anchors[None, :, :]) ** 2, axis=2), axis=1
+    )
+    masses = np.bincount(nearest, weights=weights, minlength=len(anchors))
+    return int(np.sum(masses > threshold)), masses
+
+
+chirp_rows = []
+for label, result in {
+    "Original ParisMC": chirp_original_result,
+    "TRD-ParisMC": chirp_trd_result,
+}.items():
+    covered, _ = ridge_anchor_coverage(result)
+    chirp_rows.append({
+        "method": label,
+        "log Z": float(result.log_evidence),
+        "absolute log Z error": abs(float(result.log_evidence) - chirp_target.reference_logz),
+        "target evaluations": int(result.total_target_evaluations),
+        "ridge anchors above 0.5% mass": covered,
+    })
+display(pd.DataFrame(chirp_rows).set_index("method"))
+
+reference_physical = chirp_physical(chirp_reference_result.samples)
+fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+for label, result, color in [
+    ("Reference", chirp_reference_result, "#999999"),
+    ("Original ParisMC", chirp_original_result, "#4C78A8"),
+    ("TRD-ParisMC", chirp_trd_result, "#E45756"),
+]:
+    samples, weights = normalized_sample_view(result)
+    rng = np.random.default_rng(20260729)
+    draw = rng.choice(len(samples), size=min(2_000, len(samples)), p=weights)
+    physical = chirp_physical(samples[draw])
+    axes[0].scatter(physical[:, 0], physical[:, 1], s=3, alpha=0.12, label=label, color=color)
+    axes[1].scatter(physical[:, 4], physical[:, 5], s=3, alpha=0.12, label=label, color=color)
+axes[0].set(xlabel="m1", ylabel="m2", title="Mass ridge")
+axes[1].set(xlabel="Lambda1", ylabel="Lambda2", title="Tidal ridge")
+axes[0].legend(markerscale=3)
+fig.tight_layout()
+
+comparison_corner_plot(
+    {
+        "Reference": chirp_reference_result,
+        "Original ParisMC": chirp_original_result,
+        "TRD-ParisMC": chirp_trd_result,
+    },
+    "Chirp-mass ridge 8D: first four unit-cube dimensions",
+)
+```
+
+## 7. Compare the algorithms on hard targets
 
 Now look at recorded runs on targets with multiple peaks, narrow regions, or correlated parameters. Each target has three rows:
 
@@ -1044,7 +1266,7 @@ For each target, the grey bar is original ParisMC, the blue bar is the evaluatio
 
 This is one reproducible seed, not a universal ranking. For an application, repeat several PRNG seeds and inspect joint structure, mode occupancy, evidence stability, and the parameter summaries relevant to the physical model.
 
-## 7. Use the benchmark targets
+## 8. Use the benchmark targets
 
 The analytic targets used for the comparison are included in `targets.py`. Each target provides a JAX log density, dimension, reference evidence, and reference-sampling information. The same target object can be passed to either API shown above. The full research runner is intentionally not part of the public package; the compact measured table used by this notebook is versioned beside it.
 
