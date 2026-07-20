@@ -1,24 +1,23 @@
 # ParisMC
 
-## Corrected original configuration
+ParisMC implements Parallel Adaptive Reweighting Importance Sampling (PARIS)
+in JAX {cite:p}`liu2026paris`. It targets multimodal distributions on the unit
+cube and returns weighted posterior samples and a Bayesian evidence estimate.
 
-The original repository's README configuration is available as an opt-in
-preset without changing BlackJAX's existing defaults:
+## Original ParisMC configuration
+
+`original_corrected_config` selects top-density LHS seeds, weight-based
+`single` merging, and the latter half of each process history for evidence
+estimation:
 
 ```python
 config = blackjax.parismc.original_corrected_config(ndim=2)
 algorithm = blackjax.parismc(logdensity_fn, **config)
 ```
 
-This selects top-density LHS seeds, the original weight-based `single` merge
-rule, and its latter-50% evidence window. BlackJAX rejects proposals outside
-the unit cube; the upstream implementation can accept them. Supply
+Proposals outside the unit cube are rejected. Supply
 `external_seed_covariances` with shape
 `(n_seed, ndim, ndim)` when each process needs a distinct initial covariance.
-
-ParisMC is a JAX implementation of Parallel Adaptive Reweighting Importance
-Sampling (PARIS) {cite:p}`liu2026paris`. It targets multimodal distributions on
-the unit cube and estimates both posterior expectations and Bayesian evidence.
 
 ## Core algorithm
 
@@ -35,17 +34,12 @@ from weighted local moments. One iteration performs the following operations:
    region.
 6. Estimate evidence from the weighted process histories.
 
-The rolling denominator is the important computational device. Adding the new
-proposal contribution and removing the expired contribution avoids a full
-quadratic recomputation over all historical proposals. Samples outside the
-window become fixed history while recent samples continue to adapt.
+The rolling denominator adds the new proposal contribution and removes the
+expired contribution. This avoids a full quadratic recomputation over all
+historical proposals. Samples outside the window become fixed history while
+recent samples continue to adapt.
 
-## Differences from the reference implementation
-
-The implementation follows the paper's sample-centred mixtures, rolling
-denominators, covariance updates, parallel processes, and merging structure,
-but it is not a line-for-line port of
-[mx-Liu123/parismc](https://github.com/mx-Liu123/parismc):
+## Computational controls
 
 - State is a fixed-shape `ParisMCState` pytree. Preallocated arrays and masks
   make the transition compatible with `jax.jit`, `jax.vmap`, and accelerators.
@@ -54,22 +48,15 @@ but it is not a line-for-line port of
   subtraction triggers an exact window repair, preventing silent underflow in
   high dimensions.
 - The default seed selector balances density and spatial diversity. Set
-  `seed_selection="top_density"` for the reference implementation's top-density
-  behaviour.
+  `seed_selection="top_density"` to select candidates by density rank.
 - Mahalanobis, symmetric-KL, and unscented Jensen-Shannon merge rules are
-  available. An explicit `merge_dist=4.0` provides the reference-compatible
-  Mahalanobis threshold.
-- Covariance validity uses a conservative log-determinant floor of `-100`;
-  the reference code uses `-500`. Diagonal jitter and finite-value guards are
-  also applied.
-
-These changes preserve the adaptive importance-sampling mechanism while making
-the transition functional and numerically stable on CPU, GPU, and TPU.
+  available. `merge_dist` sets the corresponding merge threshold directly.
+- Covariance validity uses a log-determinant floor of `-100`, diagonal jitter,
+  and finite-value guards.
 
 ## TRD extension
 
-TRD is a finite workflow around the original transition. Its standard
-configuration is the one validated by the completed 18-target benchmark.
+TRD adds tempered discovery and a bounded posterior finalizer around ParisMC.
 
 ### 1. Tempered discovery
 
@@ -104,8 +91,7 @@ dimension rules are:
 
 For 20D and higher, the standard configuration also monitors raw posterior
 ESS between iterations 300 and 500. Five checks below 1% trigger finalization.
-This is a data-dependent handoff; iteration 340 in the validation run was an
-outcome, not a fixed stopping iteration.
+The handoff iteration is determined from the observed ESS sequence.
 
 ### 3. Bounded finalization
 
@@ -141,8 +127,8 @@ evaluations.
 
 ## API levels
 
-`blackjax.parismc` exposes the standard BlackJAX `init`/`step` interface for the
-core transition. The extension is available as `blackjax.parismc.trd`, with
+`blackjax.parismc` exposes the BlackJAX `init`/`step` interface for the core
+transition. TRD is available as `blackjax.parismc.trd`, with
 dimension-scaled settings from `blackjax.parismc.trd_config(ndim)`. Configuration
 objects are immutable dataclasses and can be overridden explicitly with
 `dataclasses.replace`.
