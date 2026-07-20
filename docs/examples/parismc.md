@@ -12,8 +12,10 @@ kernelspec:
 
 # ParisMC in BlackJAX: original algorithm and TRD extension
 
-BlackJAX provides the original ParisMC algorithm and the TRD extension. The
-examples report posterior geometry, mode allocation, log-evidence, and
+See {doc}`../parismc` for the algorithms and {doc}`../parismc_modes` for the
+API, configuration, and result fields.
+
+The examples report posterior geometry, mode allocation, log-evidence, and
 target-evaluation cost on analytic targets.
 
 - `blackjax.parismc(...)` runs the original ParisMC algorithm.
