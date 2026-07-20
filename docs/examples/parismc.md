@@ -47,27 +47,32 @@ BlackJAX provides ParisMC through its standard `init` and `step` API. TRD adds
 tempered initialization and posterior finalization.
 
 ```{code-cell}
+import sys
 from dataclasses import replace
 from pathlib import Path
-import sys
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from IPython.display import display
-from tqdm.auto import tqdm, trange
+from tqdm.auto import tqdm
 
 REPO = Path.cwd().resolve()
-while REPO != REPO.parent and not (REPO / 'benchmarks' / 'parismc_modes').exists():
+while REPO != REPO.parent and not (REPO / "benchmarks" / "parismc_modes").exists():
     REPO = REPO.parent
-assert (REPO / 'benchmarks' / 'parismc_modes').exists(), 'Run from the BlackJAX source tree.'
+assert (
+    REPO / "benchmarks" / "parismc_modes"
+).exists(), "Run from the BlackJAX source tree."
 sys.path.insert(0, str(REPO))
 
-import blackjax
+import blackjax  # noqa: E402
+from benchmarks.parismc_modes.targets import make_targets  # noqa: E402
 
-print('BlackJAX:', blackjax.__version__)
-print('JAX device:', jax.devices()[0])
+print("BlackJAX:", blackjax.__version__)
+print("JAX device:", jax.devices()[0])
 ```
 
 ## 1. Run original ParisMC on a separated mixture
@@ -455,8 +460,6 @@ components. The physical box $[-0.2, 1.2]^{10}$ is mapped to the unit cube. The
 analytic finite-box integral provides the reference `log_evidence`.
 
 ```{code-cell}
-from types import SimpleNamespace
-
 original_modes_physical = np.array([
     [0.85, 0.05, 0.85, 0.65, 0.05, 0.45, 0.55, 0.85, 0.45, 0.65],
     [0.45, 0.75, 0.25, 0.35, 0.45, 0.95, 0.45, 0.65, 0.95, 0.85],
@@ -948,8 +951,6 @@ analytic finite-cube reference evidence. The comparison reports evidence,
 mode allocation, target-evaluation cost, and four-dimensional corner plots.
 
 ```{code-cell}
-from benchmarks.parismc_modes.targets import make_targets
-
 targets_by_name = {target.name: target for target in make_targets(reference_samples=2**12)}
 complex20_target = targets_by_name["Complex 20D"]
 complex20_reference_result = SimpleNamespace(
@@ -1519,8 +1520,6 @@ This is one reproducible seed, not a universal ranking. For an application, repe
 The analytic targets used for the comparison are included in `targets.py`. Each target provides a JAX log density, dimension, reference evidence, and reference-sampling information. The same target object can be passed to either API shown above. The full research runner is intentionally not part of the public package; the compact measured table used by this notebook is versioned beside it.
 
 ```{code-cell}
-from benchmarks.parismc_modes.targets import make_targets
-
 targets = {target.name: target for target in make_targets(reference_samples=2**12)}
 selected_target = targets['Sophisticated Multimodal 5D']
 pd.Series({
