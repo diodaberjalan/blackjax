@@ -31,6 +31,9 @@ for _ in range(config["max_iterations"]):
 samples, weights = blackjax.parismc.weighted_samples(state)
 ```
 
+The raw `init`/`step` API does not print or invoke host callbacks. `ParisMCInfo`
+remains on the JAX device until application code converts or prints its fields.
+
 `original_corrected_config` uses top-density initialization, `single` merging,
 and a latter-50% evidence window. Proposals outside the unit cube are rejected.
 For a new target, `original_recommended_config` scales seed count, initialization
@@ -70,6 +73,21 @@ algorithm = blackjax.parismc.trd(
 )
 result = algorithm.run(jax.random.key(42), jnp.full((ndim,), 0.5))
 ```
+
+Set `diagnostics=False` to run the ParisMC stage without progress callbacks,
+trace collection, convergence checks, low-ESS checks, or reseeding:
+
+```python
+result = algorithm.run(
+    jax.random.key(42),
+    jnp.full((ndim,), 0.5),
+    diagnostics=False,
+)
+```
+
+This mode avoids per-iteration device-to-host diagnostic transfers and runs
+ParisMC to `config.max_iterations`. Final evidence, posterior, acceptance, and
+evaluation-count fields are still returned.
 
 The result provides:
 

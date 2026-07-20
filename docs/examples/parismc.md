@@ -288,7 +288,7 @@ pd.Series({
 
 ### User-adjustable TRD settings
 
-> **Edit only the five values in the marked block for routine tuning.** Leave
+> **Edit only the marked values for routine tuning.** Leave
 > them unchanged for the first run.
 
 Start with the standard values below. Change a value only when the associated
@@ -302,6 +302,7 @@ tempering_mcmc_steps = 2       # Increase to 4 if tempered particles move poorly
 max_parismc_iterations = trd_config.max_iterations  # Reduce to cap exploration cost.
 num_seeds = trd_config.n_seed  # Increase if many separated regions are expected.
 finalizer_batch_size = 4_096   # Reduce to 2_048 or 1_024 after a device OOM.
+TRD_DIAGNOSTICS = True         # False: no progress, traces, or early stopping.
 # ----------------------------------------------------------
 
 trd_config = replace(
@@ -358,7 +359,7 @@ pd.Series({
 }, name="evaluation allocation").to_frame()
 
 # A full run is intentionally explicit because it can be expensive:
-# result = trd.run(jax.random.key(2), mean)
+# result = trd.run(jax.random.key(2), mean, diagnostics=TRD_DIAGNOSTICS)
 # result.samples                 # equal-weight posterior draws
 # result.info.log_evidence       # defensive-IS log evidence
 # result.info.target_evaluations # all three stages
@@ -688,6 +689,7 @@ Execute this cell to run the complete TRD workflow: tempered initialization, Par
 ```{code-cell}
 # ---------------- USER RUN CONTROL ----------------
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
+TRD_10D_DIAGNOSTICS = True  # False removes per-iteration host diagnostics.
 # --------------------------------------------------
 TRD_CACHE = Path("parismc_trd_gmm10_v12.npz")
 trd_10d_result = None
@@ -698,7 +700,8 @@ if RUN_TRD_10D:
         paper_target.ndim,
         config=trd_10d_config,
     )
-    print("Running TRD: tempered initialization, ParisMC exploration, then posterior finalization.")
+    if TRD_10D_DIAGNOSTICS:
+        print("Running TRD: tempered initialization, ParisMC exploration, then posterior finalization.")
     progress_bars = {}
 
     def show_trd_progress(phase, completed, total):
@@ -715,6 +718,7 @@ if RUN_TRD_10D:
         jax.random.key(20260720),
         jnp.full(paper_target.ndim, 0.5),
         progress_fn=show_trd_progress,
+        diagnostics=TRD_10D_DIAGNOSTICS,
     )
     trd_10d_result = SimpleNamespace(
         samples=workflow_result.samples,
@@ -883,6 +887,7 @@ cache files.
 ```{code-cell}
 # ---------------- USER RUN CONTROL ----------------
 RUN_COMPLEX20 = True
+COMPLEX20_TRD_DIAGNOSTICS = True  # False removes per-iteration host diagnostics.
 # --------------------------------------------------
 COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v1.npz")
 COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v6.npz")
@@ -953,6 +958,7 @@ if RUN_COMPLEX20:
         jax.random.key(20260726),
         jnp.full(complex20_target.ndim, 0.5),
         progress_fn=show_complex20_progress,
+        diagnostics=COMPLEX20_TRD_DIAGNOSTICS,
     )
     complex20_trd_result = SimpleNamespace(
         samples=complex20_workflow.samples,
@@ -1100,6 +1106,7 @@ chirp_trd_config = blackjax.parismc.trd_config(chirp_target.ndim)
 ```{code-cell}
 # ---------------- USER RUN CONTROL ----------------
 RUN_CHIRP8 = True
+CHIRP8_TRD_DIAGNOSTICS = True  # False removes per-iteration host diagnostics.
 # --------------------------------------------------
 CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_iter3100_v3.npz")
 CHIRP_TRD_CACHE = Path("parismc_trd_chirp8_standard18_v2.npz")
@@ -1166,6 +1173,7 @@ if RUN_CHIRP8:
         jax.random.key(20260728),
         jnp.full(chirp_target.ndim, 0.5),
         progress_fn=show_chirp_progress,
+        diagnostics=CHIRP8_TRD_DIAGNOSTICS,
     )
     chirp_trd_result = SimpleNamespace(
         samples=chirp_workflow.samples,

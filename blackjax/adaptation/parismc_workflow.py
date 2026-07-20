@@ -1213,9 +1213,10 @@ def build_workflow(
 
     Returns
     -------
-    An adaptation algorithm with ``run(rng_key, position, progress_fn=None)``.
-    When supplied, ``progress_fn`` receives ``(phase, completed, total)`` for
-    adaptive tempering, ParisMC exploration, and posterior finalization.
+    An adaptation algorithm with
+    ``run(rng_key, position, progress_fn=None, diagnostics=True)``. When
+    diagnostics are enabled, ``progress_fn`` receives
+    ``(phase, completed, total)`` updates.
     """
     _validate_config(ndim, config)
 
@@ -1223,19 +1224,21 @@ def build_workflow(
         rng_key: PRNGKey,
         position: Array,
         progress_fn: ProgressCallback | None = None,
+        diagnostics: bool = True,
     ) -> ParisMCWorkflowResult:
         if position.shape != (ndim,):
             raise ValueError(f"position must have shape ({ndim},)")
         key_tempered, key_parismc, key_loop, key_finalizer = jax.random.split(
             rng_key, 4
         )
+        active_progress_fn = progress_fn if diagnostics else None
         tempered_result = tempered_initialization(
             key_tempered,
             logdensity_fn,
             ndim,
             config.n_seed,
             config.tempered,
-            progress_fn,
+            active_progress_fn,
         )
 
         def make_raw(seed_points, seed_logdensities, seed_covariances):
@@ -1282,14 +1285,18 @@ def build_workflow(
             key_loop, key_step = jax.random.split(key_loop)
             next_state, info = step(key_step, state)
             state = cast(parismc.ParisMCState, next_state)
-            logz_trace.append(info.logZ)
-            alive_trace.append(info.alive_count)
-            alive_count = int(info.alive_count)
-            low_alive_count = (
-                low_alive_count + 1 if alive_count < config.reseed_live_threshold else 0
+            if diagnostics:
+                logz_trace.append(info.logZ)
+                alive_trace.append(info.alive_count)
+                alive_count = int(info.alive_count)
+                low_alive_count = (
+                    low_alive_count + 1
+                    if alive_count < config.reseed_live_threshold
+                    else 0
             )
             if (
-                config.reseed_enabled
+                diagnostics
+                and config.reseed_enabled
                 and reseed_count == 0
                 and low_alive_count >= config.reseed_stability_iterations
             ):
@@ -1310,14 +1317,15 @@ def build_workflow(
                 low_alive_count = 0
                 stable_count = 0
                 continue
-            if progress_fn is not None:
-                progress_fn("ParisMC", iterations, config.max_iterations)
+            if active_progress_fn is not None:
+                active_progress_fn("ParisMC", iterations, config.max_iterations)
             in_low_ess_window = iterations >= config.low_ess_handoff_start and (
                 config.low_ess_handoff_end is None
                 or iterations <= config.low_ess_handoff_end
             )
             if (
-                config.low_ess_handoff_enabled
+                diagnostics
+                and config.low_ess_handoff_enabled
                 and in_low_ess_window
                 and iterations % config.low_ess_handoff_check_interval == 0
             ):
@@ -1335,7 +1343,7 @@ def build_workflow(
                 if low_ess_count >= config.low_ess_handoff_patience:
                     low_ess_handoff_iteration = iterations
                     break
-            if iterations >= config.convergence_warmup:
+            if diagnostics and iterations >= config.convergence_warmup:
                 stable_count = (
                     stable_count + 1
                     if float(info.dlogZ) <= config.convergence_threshold
@@ -1343,11 +1351,11 @@ def build_workflow(
                 )
                 if stable_count >= config.convergence_patience:
                     break
-        if progress_fn is not None:
-            progress_fn("ParisMC", iterations, iterations)
+        if active_progress_fn is not None:
+            active_progress_fn("ParisMC", iterations, iterations)
 
-        if progress_fn is not None:
-            progress_fn("TRD finalizer", 0, 1)
+        if active_progress_fn is not None:
+            active_progress_fn("TRD finalizer", 0, 1)
         parismc_evals = prior_parismc_evaluations + int(state.total_evals)
         exploration_evals = tempered_result.target_evaluations + parismc_evals
         finalizer_result = relaxed_defensive_is(
@@ -1359,8 +1367,8 @@ def build_workflow(
             tempered_result.global_covariance,
             parismc_evaluations_override=exploration_evals,
         )
-        if progress_fn is not None:
-            progress_fn("TRD finalizer", 1, 1)
+        if active_progress_fn is not None:
+            active_progress_fn("TRD finalizer", 1, 1)
         info = ParisMCWorkflowInfo(
             finalizer_result.log_evidence,
             tempered_result.log_evidence,
@@ -1417,7 +1425,11 @@ def as_top_level_api(
 
     Returns
     -------
-    An adaptation algorithm with ``run(rng_key, position, progress_fn=None)``.
-    The optional callback receives ``(phase, completed, total)`` updates.
+    An adaptation algorithm with
+    ``run(rng_key, position, progress_fn=None, diagnostics=True)``. Setting
+    ``diagnostics=False`` disables progress callbacks, trace collection,
+    convergence checks, low-ESS handoff, and reseeding during the ParisMC
+    stage. ParisMC then runs to ``config.max_iterations`` without per-iteration
+    device-to-host diagnostic transfers.
     """
     return build_workflow(logdensity_fn, ndim, config or default_config(ndim))

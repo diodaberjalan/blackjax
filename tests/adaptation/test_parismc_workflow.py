@@ -351,6 +351,35 @@ class TestParisMCWorkflow(BlackJAXTest):
         self.assertEqual(phases, {"tempering", "ParisMC", "TRD finalizer"})
         self.assertEqual(events[-1], ("TRD finalizer", 1, 1))
 
+    def test_diagnostics_can_be_disabled(self):
+        events = []
+        config = replace(
+            _small_config(),
+            max_iterations=2,
+            convergence_warmup=1,
+            convergence_patience=1,
+            reseed_live_threshold=5,
+            reseed_stability_iterations=1,
+            low_ess_handoff_enabled=True,
+            low_ess_handoff_start=1,
+            low_ess_handoff_patience=1,
+        )
+        result = blackjax.parismc.trd(_logdensity, 2, config=config).run(
+            self.next_key(),
+            jnp.full((2,), 0.5),
+            progress_fn=lambda phase, completed, total: events.append(
+                (phase, completed, total)
+            ),
+            diagnostics=False,
+        )
+
+        self.assertEqual(events, [])
+        self.assertEqual(int(result.info.parismc_iterations), 2)
+        self.assertEqual(result.info.log_evidence_trace.shape, (0,))
+        self.assertEqual(result.info.alive_process_trace.shape, (0,))
+        self.assertEqual(int(result.info.reseed_count), 0)
+        self.assertFalse(bool(result.info.low_ess_handoff_triggered))
+
     def test_mode_aware_finalizer_preserves_separated_modes(self):
         config = replace(
             _small_config(),

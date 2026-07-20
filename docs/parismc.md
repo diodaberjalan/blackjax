@@ -144,5 +144,11 @@ dimension-scaled settings from `blackjax.parismc.trd_config(ndim)`. Configuratio
 objects are immutable dataclasses and can be overridden explicitly with
 `dataclasses.replace`.
 
+`algorithm.run(..., diagnostics=False)` disables progress callbacks, trace
+collection, convergence checks, low-ESS handoff, and reseeding during the
+ParisMC stage. The stage runs to `max_iterations` without per-iteration
+device-to-host diagnostic transfers. Final posterior and evidence fields remain
+available.
+
 See {doc}`examples/parismc` for a minimal kernel example and
 {doc}`parismc_modes` for complete workflow commands.
