@@ -211,7 +211,6 @@ iteration limits, seed selection, merging, and finalization from `ndim`.
 
 ```{code-cell}
 trd_config = blackjax.parismc.trd_config(ndim)
-trd = blackjax.parismc.trd(logdensity, ndim=ndim, config=trd_config)
 pd.Series({
     'tempered particles': trd_config.tempered.num_particles,
     'ParisMC processes': trd_config.n_seed,
@@ -224,34 +223,47 @@ pd.Series({
 }, name='effective value').to_frame()
 ```
 
-Most runs only need the default. These controls cover the usual adjustments:
+### User-adjustable TRD settings
 
-| Goal | Parameter | Effect |
-|---|---|---|
-| Limit exploration cost | `max_iterations` | Upper bound on sequential ParisMC iterations |
-| Spend more on mode discovery | `tempered.num_particles` | More tempered particles; cost grows approximately linearly |
-| Improve movement on correlated targets | `tempered.num_mcmc_steps` | More MCMC transitions at each tempering level |
-| Represent more separated regions | `n_seed` | More parallel processes and higher per-iteration cost |
-| Reduce device memory | `finalizer.evaluation_batch_size` | Smaller evaluation batches without changing the target-evaluation budget |
+> **Edit only the five values in the marked block for routine tuning.** Leave
+> them unchanged for the first run.
 
-Nested settings are immutable. `replace` changes only the selected controls:
+Start with the standard values below. Change a value only when the associated
+diagnostic appears. The rest of the TRD configuration stays at its tested
+default.
 
 ```{code-cell}
-hard_target_config = replace(
+# ---------------- USER-ADJUSTABLE SETTINGS ----------------
+particles_per_dimension = 128  # Increase to 192 if narrow modes are missed.
+tempering_mcmc_steps = 2       # Increase to 4 if tempered particles move poorly.
+max_parismc_iterations = trd_config.max_iterations  # Reduce to cap exploration cost.
+num_seeds = trd_config.n_seed  # Increase if many separated regions are expected.
+finalizer_batch_size = 4_096   # Reduce to 2_048 or 1_024 after a device OOM.
+# ----------------------------------------------------------
+
+trd_config = replace(
     trd_config,
+    max_iterations=max_parismc_iterations,
+    n_seed=num_seeds,
     tempered=replace(
         trd_config.tempered,
-        num_particles=192 * ndim,
-        num_mcmc_steps=4,
+        num_particles=particles_per_dimension * ndim,
+        num_mcmc_steps=tempering_mcmc_steps,
+    ),
+    finalizer=replace(
+        trd_config.finalizer,
+        evaluation_batch_size=finalizer_batch_size,
     ),
 )
+trd = blackjax.parismc.trd(logdensity, ndim=ndim, config=trd_config)
 ```
 
 For a smaller budget, reduce `max_iterations` first so tempered discovery keeps
-its standard coverage. For narrow or strongly correlated targets, increase the
-tempered particle count and MCMC steps as shown above. The default dimension
-scaling already increases particles, ParisMC history, and finalizer relaxation
-length with `ndim`.
+its standard coverage. `finalizer_batch_size` changes memory use but not the
+target-evaluation budget. The default already scales particles, ParisMC history,
+and finalizer relaxation length with `ndim`.
+Keep the finalizer sample and chain counts automatic; TRD sets them after it
+measures the tempering and ParisMC cost.
 
 TRD resolves the finalizer only after observing the combined tempered
 initialization and ParisMC exploration cost $E_X$. With the adaptive
@@ -570,7 +582,9 @@ if original_10d_result is not None:
 
 The standard 10D configuration uses 1,280 tempered particles and derives the
 remaining dimension-dependent settings automatically. The finalizer derives
-its evaluation budget from the completed tempering and ParisMC stages.
+its evaluation budget from the completed tempering and ParisMC stages. No
+target-specific TRD adjustment is used here; apply changes through the
+user-adjustable block in Section 3.
 
 ```{code-cell}
 trd_10d_config = blackjax.parismc.trd_config(paper_target.ndim)
@@ -761,6 +775,7 @@ complex20_original_config = blackjax.parismc.original_recommended_config(
 complex20_original_stop = {"threshold": 0.01, "warmup": 1_000, "patience": 8}
 
 complex20_trd_config = blackjax.parismc.trd_config(complex20_target.ndim)
+# No target-specific TRD override. Section 3 contains the user-adjustable block.
 
 display(pd.Series(complex20_original_config, name="Original ParisMC"))
 display(pd.Series({
@@ -973,6 +988,7 @@ chirp_original_config = blackjax.parismc.original_recommended_config(
     expected_num_modes=1,
     init_cov_scale=0.0001,
 )
+# Target-specific original-ParisMC adjustment established by the benchmark:
 chirp_original_config["max_iterations"] = 3_100
 chirp_original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
 chirp_original_stop["warmup"] = max(
@@ -981,6 +997,7 @@ chirp_original_stop["warmup"] = max(
 )
 
 chirp_trd_config = blackjax.parismc.trd_config(chirp_target.ndim)
+# No target-specific TRD override. Section 3 contains the user-adjustable block.
 ```
 
 ```{code-cell}
