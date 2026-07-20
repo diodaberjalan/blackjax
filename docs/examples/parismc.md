@@ -772,13 +772,27 @@ The original configuration comes from the public dimension-scaled helper. The
 TRD configuration is explicit; its tempered seed diversity is retained even
 though this target has one connected mode.
 
+The first cached original run stopped incorrectly at iteration 209 and had a
+log-evidence error of 1.73 nats. For this 20D geometry the adjusted original
+run uses 50 parallel seeds, defers distance merging until after the run, and
+sets its iteration cap from the TRD evaluation budget. Convergence is checked
+only when ParisMC has produced a fresh evidence update.
+
 ```{code-cell}
 corr20_original_config = blackjax.parismc.original_recommended_config(
     corr20_target.ndim,
     expected_num_modes=1,
     init_cov_scale=0.025,
 )
-corr20_original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
+corr20_original_config.update(
+    n_seed=50,
+    lhs_num=100_000,
+    max_iterations=18_568,
+    merge_strategy="distance",
+    merge_dist=0.5,
+    merge_interval=18_569,  # retain all parallel processes for this run
+)
+corr20_original_stop = {"threshold": 0.01, "warmup": 1_000, "patience": 8}
 
 corr20_trd_config = blackjax.parismc.TRDConfig(
     n_seed=100,
@@ -840,7 +854,7 @@ cache files.
 
 ```{code-cell}
 RUN_CORR20 = True
-CORR20_ORIGINAL_CACHE = Path("parismc_original_corr20_v1.npz")
+CORR20_ORIGINAL_CACHE = Path("parismc_original_corr20_parallel_v2.npz")
 CORR20_TRD_CACHE = Path("parismc_trd_corr20_v1.npz")
 
 if RUN_CORR20:
@@ -866,13 +880,17 @@ if RUN_CORR20:
     corr20_step = jax.jit(corr20_original_algorithm.step)
     corr20_trace = []
     corr20_stable = 0
+    corr20_last_logz_iteration = -1
     for iteration in trange(
         corr20_original_config["max_iterations"], desc="Original ParisMC correlated 20D"
     ):
         corr20_key, corr20_step_key = jax.random.split(corr20_key)
         corr20_state, corr20_info = corr20_step(corr20_step_key, corr20_state)
         corr20_trace.append(corr20_info.logZ)
-        if iteration + 1 >= corr20_original_stop["warmup"]:
+        fresh_logz = int(corr20_state.last_logZ_iter) > corr20_last_logz_iteration
+        if fresh_logz:
+            corr20_last_logz_iteration = int(corr20_state.last_logZ_iter)
+        if fresh_logz and iteration + 1 >= corr20_original_stop["warmup"]:
             corr20_stable = (
                 corr20_stable + 1
                 if float(corr20_info.dlogZ) <= corr20_original_stop["threshold"]
@@ -996,6 +1014,12 @@ The chirp-mass benchmark is a single connected posterior represented by 24
 overlapping narrow components along a curved ridge. Recovering one high-density
 point is not sufficient: posterior draws should extend along the full ridge.
 
+Here the first cached original run also stopped at iteration 209 and missed the
+reference evidence by 1.30 nats. With the same original algorithm, running the
+validated 3,100-iteration cap gives `log Z = -27.27938` versus the analytic
+`-27.27626` at 111,391 target evaluations. The cell therefore uses that cap
+instead of treating unchanged intermediate `dlogZ` values as convergence.
+
 ```{code-cell}
 chirp_target = targets_by_name["Chirp-Mass Ridge 8D"]
 chirp_reference_samples = chirp_target.reference_sampler(12_000)
@@ -1009,7 +1033,12 @@ chirp_original_config = blackjax.parismc.original_recommended_config(
     expected_num_modes=1,
     init_cov_scale=0.0001,
 )
+chirp_original_config["max_iterations"] = 3_100
 chirp_original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
+chirp_original_stop["warmup"] = max(
+    chirp_original_config["max_iterations"] + 1,
+    int(chirp_original_config["alpha"]),
+)
 
 chirp_trd_config = blackjax.parismc.TRDConfig(
     n_seed=100,
@@ -1060,7 +1089,7 @@ chirp_trd_config = blackjax.parismc.TRDConfig(
 
 ```{code-cell}
 RUN_CHIRP8 = True
-CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_v1.npz")
+CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_iter3100_v3.npz")
 CHIRP_TRD_CACHE = Path("parismc_trd_chirp8_v1.npz")
 
 if RUN_CHIRP8:
@@ -1074,13 +1103,17 @@ if RUN_CHIRP8:
     )
     chirp_step = jax.jit(chirp_original.step)
     chirp_trace, chirp_stable = [], 0
+    chirp_last_logz_iteration = -1
     for iteration in trange(
         chirp_original_config["max_iterations"], desc="Original ParisMC chirp ridge 8D"
     ):
         chirp_key, chirp_step_key = jax.random.split(chirp_key)
         chirp_state, chirp_info = chirp_step(chirp_step_key, chirp_state)
         chirp_trace.append(chirp_info.logZ)
-        if iteration + 1 >= chirp_original_stop["warmup"]:
+        fresh_logz = int(chirp_state.last_logZ_iter) > chirp_last_logz_iteration
+        if fresh_logz:
+            chirp_last_logz_iteration = int(chirp_state.last_logZ_iter)
+        if fresh_logz and iteration + 1 >= chirp_original_stop["warmup"]:
             chirp_stable = (
                 chirp_stable + 1
                 if float(chirp_info.dlogZ) <= chirp_original_stop["threshold"]
