@@ -144,11 +144,26 @@ dimension-scaled settings from `blackjax.parismc.trd_config(ndim)`. Configuratio
 objects are immutable dataclasses and can be overridden explicitly with
 `dataclasses.replace`.
 
-`algorithm.run(..., diagnostics=False)` disables progress callbacks, trace
-collection, convergence checks, low-ESS handoff, and reseeding during the
-ParisMC stage. The stage runs to `max_iterations` without per-iteration
-device-to-host diagnostic transfers. Final posterior and evidence fields remain
-available.
+`algorithm.run(..., diagnostics=False)` disables trace collection, convergence
+checks, low-ESS handoff, and reseeding during the ParisMC stage. Without a
+progress interval it also disables callbacks. The stage runs to `max_iterations`
+without per-iteration device-to-host diagnostic transfers. Final posterior and
+evidence fields remain available.
+
+For a low-overhead heartbeat, pass a callback and a sparse interval:
+
+```python
+result = algorithm.run(
+    key,
+    position,
+    progress_fn=progress,
+    diagnostics=False,
+    progress_interval=100,
+)
+```
+
+These updates contain only the phase and Python loop count; they do not restore
+trace collection or device diagnostic reads.
 
 See {doc}`examples/parismc` for a minimal kernel example and
 {doc}`parismc_modes` for complete workflow commands.

@@ -89,6 +89,21 @@ This mode avoids per-iteration device-to-host diagnostic transfers and runs
 ParisMC to `config.max_iterations`. Final evidence, posterior, acceptance, and
 evaluation-count fields are still returned.
 
+Add sparse heartbeat updates without enabling diagnostics:
+
+```python
+result = algorithm.run(
+    jax.random.key(42),
+    jnp.full((ndim,), 0.5),
+    progress_fn=progress,
+    diagnostics=False,
+    progress_interval=100,
+)
+```
+
+The callback receives stage boundaries and every 100th ParisMC iteration. It
+does not cause device-to-host transfers of sampler statistics.
+
 The result provides:
 
 - `result.samples` and `result.weights`: the final posterior approximation;

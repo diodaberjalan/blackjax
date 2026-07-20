@@ -1214,9 +1214,11 @@ def build_workflow(
     Returns
     -------
     An adaptation algorithm with
-    ``run(rng_key, position, progress_fn=None, diagnostics=True)``. When
-    diagnostics are enabled, ``progress_fn`` receives
-    ``(phase, completed, total)`` updates.
+    ``run(rng_key, position, progress_fn=None, diagnostics=True,
+    progress_interval=None)``. When diagnostics are enabled, ``progress_fn``
+    receives every update. With diagnostics disabled, a positive
+    ``progress_interval`` enables sparse progress updates without collecting
+    diagnostic fields.
     """
     _validate_config(ndim, config)
 
@@ -1225,13 +1227,18 @@ def build_workflow(
         position: Array,
         progress_fn: ProgressCallback | None = None,
         diagnostics: bool = True,
+        progress_interval: int | None = None,
     ) -> ParisMCWorkflowResult:
         if position.shape != (ndim,):
             raise ValueError(f"position must have shape ({ndim},)")
+        if progress_interval is not None and progress_interval < 1:
+            raise ValueError("progress_interval must be positive or None")
         key_tempered, key_parismc, key_loop, key_finalizer = jax.random.split(
             rng_key, 4
         )
-        active_progress_fn = progress_fn if diagnostics else None
+        active_progress_fn = (
+            progress_fn if diagnostics or progress_interval is not None else None
+        )
         tempered_result = tempered_initialization(
             key_tempered,
             logdensity_fn,
@@ -1281,6 +1288,7 @@ def build_workflow(
         low_ess_count = 0
         low_ess_handoff_iteration = -1
         prior_parismc_evaluations = 0
+        last_progress_iteration = 0
         for iterations in range(1, config.max_iterations + 1):
             key_loop, key_step = jax.random.split(key_loop)
             next_state, info = step(key_step, state)
@@ -1317,8 +1325,17 @@ def build_workflow(
                 low_alive_count = 0
                 stable_count = 0
                 continue
-            if active_progress_fn is not None:
+            report_progress = diagnostics or (
+                progress_interval is not None
+                and (
+                    iterations == 1
+                    or iterations % progress_interval == 0
+                    or iterations == config.max_iterations
+                )
+            )
+            if active_progress_fn is not None and report_progress:
                 active_progress_fn("ParisMC", iterations, config.max_iterations)
+                last_progress_iteration = iterations
             in_low_ess_window = iterations >= config.low_ess_handoff_start and (
                 config.low_ess_handoff_end is None
                 or iterations <= config.low_ess_handoff_end
@@ -1351,7 +1368,7 @@ def build_workflow(
                 )
                 if stable_count >= config.convergence_patience:
                     break
-        if active_progress_fn is not None:
+        if active_progress_fn is not None and last_progress_iteration != iterations:
             active_progress_fn("ParisMC", iterations, iterations)
 
         if active_progress_fn is not None:
@@ -1426,10 +1443,12 @@ def as_top_level_api(
     Returns
     -------
     An adaptation algorithm with
-    ``run(rng_key, position, progress_fn=None, diagnostics=True)``. Setting
-    ``diagnostics=False`` disables progress callbacks, trace collection,
-    convergence checks, low-ESS handoff, and reseeding during the ParisMC
-    stage. ParisMC then runs to ``config.max_iterations`` without per-iteration
-    device-to-host diagnostic transfers.
+    ``run(rng_key, position, progress_fn=None, diagnostics=True,
+    progress_interval=None)``. Setting ``diagnostics=False`` disables trace
+    collection, convergence checks, low-ESS handoff, and reseeding during the
+    ParisMC stage. ParisMC then runs to ``config.max_iterations`` without
+    per-iteration device-to-host diagnostic transfers. Supply a positive
+    ``progress_interval`` with ``progress_fn`` for sparse, iteration-only
+    heartbeat updates without restoring diagnostic transfers.
     """
     return build_workflow(logdensity_fn, ndim, config or default_config(ndim))

@@ -139,7 +139,7 @@ diagnostic_key, diagnostic_init_key = jax.random.split(diagnostic_key)
 diagnostic_state = algorithm.init(jnp.full(NDIM, 0.5), diagnostic_init_key)
 step = jax.jit(algorithm.step)
 trace = []
-for iteration in range(50):
+for iteration in range(200):
     diagnostic_key, step_key = jax.random.split(diagnostic_key)
     diagnostic_state, info = step(step_key, diagnostic_state)
     trace.append((iteration + 1, float(info.logZ), int(info.alive_count)))
@@ -175,14 +175,46 @@ def plot_evidence_diagnostic(axis, values, reference_logz, title="Evidence evolu
         span = max(float(upper - lower), 1e-6)
         axis.set_ylim(float(lower - 0.1 * span), float(upper + 0.1 * span))
 
-# The full result is an independent fixed-length run. Nothing is printed or
-# transferred to the host inside this loop.
+
+FULL_PROGRESS_INTERVAL = 100
+
+
+def run_original_with_heartbeat(algorithm, state, rng_key, total, description):
+    """Run the raw kernel without device diagnostics, updating infrequently."""
+    step = jax.jit(algorithm.step)
+    bar = tqdm(total=total, desc=description, mininterval=0.5)
+    for completed in range(1, total + 1):
+        rng_key, step_key = jax.random.split(rng_key)
+        state, _ = step(step_key, state)
+        if completed % FULL_PROGRESS_INTERVAL == 0 or completed == total:
+            bar.update(completed - bar.n)
+    bar.close()
+    return state, rng_key
+
+
+def sparse_workflow_progress(description):
+    """Create stage bars for a diagnostics-free TRD run."""
+    bars = {}
+
+    def update(phase, completed, total):
+        if phase not in bars:
+            bars[phase] = tqdm(total=total, desc=f"{description}: {phase}", mininterval=0.5)
+        bar = bars[phase]
+        bar.total = total
+        bar.update(max(0, completed - bar.n))
+        if completed >= total:
+            bar.close()
+
+    return update
+
+# The full result is an independent fixed-length run. The sparse bar uses only
+# the Python iteration count; no sampler diagnostics are transferred.
 key = jax.random.key(42)
 key, init_key = jax.random.split(key)
 state = algorithm.init(jnp.full(NDIM, 0.5), init_key)
-for _ in range(original_config["max_iterations"]):
-    key, step_key = jax.random.split(key)
-    state, _ = step(step_key, state)
+state, key = run_original_with_heartbeat(
+    algorithm, state, key, original_config["max_iterations"], "Original ParisMC 2D"
+)
 
 samples, weights = blackjax.parismc.weighted_samples(state)
 samples, weights = np.asarray(samples), np.asarray(weights)
@@ -631,7 +663,7 @@ used as the benchmark result. The live count changes only when processes
 merge, so its diagnostic is a step plot; a flat section is expected.
 
 ```{code-cell}
-def run_original_diagnostic(logdensity, ndim, config, rng_key, num_steps=50):
+def run_original_diagnostic(logdensity, ndim, config, rng_key, num_steps=200):
     algorithm = blackjax.parismc(logdensity, **config)
     rng_key, init_key = jax.random.split(rng_key)
     state = algorithm.init(jnp.full(ndim, 0.5), init_key)
@@ -645,7 +677,7 @@ def run_original_diagnostic(logdensity, ndim, config, rng_key, num_steps=50):
     return np.asarray(logz_trace), np.asarray(alive_trace)
 
 
-ORIGINAL_DIAGNOSTIC_STEPS = 50
+ORIGINAL_DIAGNOSTIC_STEPS = 200
 original_10d_diagnostic_trace, original_10d_alive_trace = run_original_diagnostic(
     paper_target.logdensity,
     paper_target.ndim,
@@ -682,10 +714,13 @@ if RUN_ORIGINAL_10D:
     key = jax.random.key(20260719)
     key, init_key = jax.random.split(key)
     state = original_algorithm.init(jnp.full(paper_target.ndim, 0.5), init_key)
-    step = jax.jit(original_algorithm.step)
-    for _ in range(original_10d_config["max_iterations"]):
-        key, step_key = jax.random.split(key)
-        state, _ = step(step_key, state)
+    state, key = run_original_with_heartbeat(
+        original_algorithm,
+        state,
+        key,
+        original_10d_config["max_iterations"],
+        "Original ParisMC 10D",
+    )
     samples, weights = blackjax.parismc.weighted_samples(state)
     original_10d_result = SimpleNamespace(
         samples=samples,
@@ -751,7 +786,7 @@ Run a small number of ParisMC iterations with diagnostics enabled. This run is
 only for inspecting the evolution; its posterior is not used in the comparison.
 
 ```{code-cell}
-TRD_DIAGNOSTIC_STEPS = 50
+TRD_DIAGNOSTIC_STEPS = 200
 trd_10d_diagnostic_config = replace(
     trd_10d_config,
     max_iterations=TRD_DIAGNOSTIC_STEPS,
@@ -798,7 +833,9 @@ if RUN_TRD_10D:
     workflow_result = trd_algorithm.run(
         jax.random.key(20260720),
         jnp.full(paper_target.ndim, 0.5),
+        progress_fn=sparse_workflow_progress("TRD 10D"),
         diagnostics=False,
+        progress_interval=FULL_PROGRESS_INTERVAL,
     )
     trd_10d_result = SimpleNamespace(
         samples=workflow_result.samples,
@@ -962,11 +999,11 @@ display(pd.Series({
 Run both workflows. These are independent live calculations and use separate
 cache files.
 
-First inspect 50 ParisMC iterations with diagnostics enabled. The full result
+First inspect 200 ParisMC iterations with diagnostics enabled. The full result
 below is produced by a separate run.
 
 ```{code-cell}
-COMPLEX20_DIAGNOSTIC_STEPS = 50
+COMPLEX20_DIAGNOSTIC_STEPS = 200
 complex20_original_logz_trace, complex20_original_alive_trace = run_original_diagnostic(
     complex20_target.logdensity,
     complex20_target.ndim,
@@ -1028,10 +1065,13 @@ if RUN_COMPLEX20:
     complex20_state = complex20_original_algorithm.init(
         jnp.full(complex20_target.ndim, 0.5), complex20_init_key
     )
-    complex20_step = jax.jit(complex20_original_algorithm.step)
-    for _ in range(complex20_original_config["max_iterations"]):
-        complex20_key, complex20_step_key = jax.random.split(complex20_key)
-        complex20_state, _ = complex20_step(complex20_step_key, complex20_state)
+    complex20_state, complex20_key = run_original_with_heartbeat(
+        complex20_original_algorithm,
+        complex20_state,
+        complex20_key,
+        complex20_original_config["max_iterations"],
+        "Original ParisMC Complex 20D",
+    )
     complex20_original_samples, complex20_original_weights = blackjax.parismc.weighted_samples(
         complex20_state
     )
@@ -1056,7 +1096,9 @@ if RUN_COMPLEX20:
     ).run(
         jax.random.key(20260726),
         jnp.full(complex20_target.ndim, 0.5),
+        progress_fn=sparse_workflow_progress("TRD Complex 20D"),
         diagnostics=False,
+        progress_interval=FULL_PROGRESS_INTERVAL,
     )
     complex20_trd_result = SimpleNamespace(
         samples=complex20_workflow.samples,
@@ -1208,7 +1250,7 @@ chirp_trd_config = blackjax.parismc.trd_config(chirp_target.ndim)
 Inspect a short evolution before running the full calculation.
 
 ```{code-cell}
-CHIRP8_DIAGNOSTIC_STEPS = 50
+CHIRP8_DIAGNOSTIC_STEPS = 200
 chirp_original_logz_trace, chirp_original_alive_trace = run_original_diagnostic(
     chirp_target.logdensity,
     chirp_target.ndim,
@@ -1270,10 +1312,13 @@ if RUN_CHIRP8:
     chirp_state = chirp_original.init(
         jnp.full(chirp_target.ndim, 0.5), chirp_init_key
     )
-    chirp_step = jax.jit(chirp_original.step)
-    for _ in range(chirp_original_config["max_iterations"]):
-        chirp_key, chirp_step_key = jax.random.split(chirp_key)
-        chirp_state, _ = chirp_step(chirp_step_key, chirp_state)
+    chirp_state, chirp_key = run_original_with_heartbeat(
+        chirp_original,
+        chirp_state,
+        chirp_key,
+        chirp_original_config["max_iterations"],
+        "Original ParisMC chirp ridge 8D",
+    )
     chirp_samples, chirp_weights = blackjax.parismc.weighted_samples(chirp_state)
     chirp_original_result = SimpleNamespace(
         samples=chirp_samples,
@@ -1296,7 +1341,9 @@ if RUN_CHIRP8:
     ).run(
         jax.random.key(20260728),
         jnp.full(chirp_target.ndim, 0.5),
+        progress_fn=sparse_workflow_progress("TRD Chirp 8D"),
         diagnostics=False,
+        progress_interval=FULL_PROGRESS_INTERVAL,
     )
     chirp_trd_result = SimpleNamespace(
         samples=chirp_workflow.samples,

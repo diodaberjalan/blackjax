@@ -380,6 +380,24 @@ class TestParisMCWorkflow(BlackJAXTest):
         self.assertEqual(int(result.info.reseed_count), 0)
         self.assertFalse(bool(result.info.low_ess_handoff_triggered))
 
+    def test_sparse_progress_without_diagnostics(self):
+        events = []
+        config = replace(_small_config(), max_iterations=3)
+        result = blackjax.parismc.trd(_logdensity, 2, config=config).run(
+            self.next_key(),
+            jnp.full((2,), 0.5),
+            progress_fn=lambda phase, completed, total: events.append(
+                (phase, completed, total)
+            ),
+            diagnostics=False,
+            progress_interval=2,
+        )
+
+        paris_events = [event for event in events if event[0] == "ParisMC"]
+        self.assertEqual(paris_events, [("ParisMC", 1, 3), ("ParisMC", 2, 3), ("ParisMC", 3, 3)])
+        self.assertEqual(result.info.log_evidence_trace.shape, (0,))
+        self.assertEqual(result.info.alive_process_trace.shape, (0,))
+
     def test_mode_aware_finalizer_preserves_separated_modes(self):
         config = replace(
             _small_config(),
