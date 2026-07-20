@@ -944,6 +944,10 @@ if RUN_COMPLEX20:
         log_evidence=complex20_workflow.info.log_evidence,
         total_target_evaluations=complex20_workflow.info.target_evaluations,
         log_evidence_trace=complex20_workflow.info.log_evidence_trace,
+        tempered_target_evaluations=complex20_workflow.info.tempered_target_evaluations,
+        parismc_target_evaluations=complex20_workflow.info.parismc_target_evaluations,
+        finalizer_target_evaluations=complex20_workflow.info.finalizer_target_evaluations,
+        low_ess_handoff_iteration=complex20_workflow.info.low_ess_handoff_iteration,
     )
     np.savez_compressed(
         COMPLEX20_TRD_CACHE,
@@ -952,6 +956,10 @@ if RUN_COMPLEX20:
         log_evidence=float(complex20_trd_result.log_evidence),
         total_target_evaluations=int(complex20_trd_result.total_target_evaluations),
         log_evidence_trace=np.asarray(complex20_trd_result.log_evidence_trace),
+        tempered_target_evaluations=int(complex20_trd_result.tempered_target_evaluations),
+        parismc_target_evaluations=int(complex20_trd_result.parismc_target_evaluations),
+        finalizer_target_evaluations=int(complex20_trd_result.finalizer_target_evaluations),
+        low_ess_handoff_iteration=int(complex20_trd_result.low_ess_handoff_iteration),
     )
 else:
     original_cached = np.load(COMPLEX20_ORIGINAL_CACHE)
@@ -992,6 +1000,13 @@ for label, result in {
         "mode-mass L1 error": float(np.sum(np.abs(masses - 0.25))),
     })
 display(pd.DataFrame(complex20_rows).set_index("method"))
+
+display(pd.Series({
+    "tempered initialization": int(complex20_trd_result.tempered_target_evaluations),
+    "raw ParisMC": int(complex20_trd_result.parismc_target_evaluations),
+    "TRD finalizer": int(complex20_trd_result.finalizer_target_evaluations),
+    "ESS-triggered handoff iteration": int(complex20_trd_result.low_ess_handoff_iteration),
+}, name="TRD evaluation breakdown"))
 
 complex20_tradeoff = pd.DataFrame(complex20_rows)
 fig, axes = plt.subplots(1, 2, figsize=(11, 4))
