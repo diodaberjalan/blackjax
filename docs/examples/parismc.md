@@ -158,6 +158,23 @@ def plot_alive_processes(axis, values, title="Alive processes"):
     axis.set(xlabel="iteration", ylabel="n_live", title=title)
     axis.grid(alpha=0.2)
 
+
+def plot_evidence_diagnostic(axis, values, reference_logz, title="Evidence evolution"):
+    values = np.asarray(values, dtype=float)
+    iterations = np.arange(1, len(values) + 1)
+    finite = np.isfinite(values)
+    axis.plot(iterations[finite], values[finite], color="#D62728", linewidth=1.5)
+    axis.axhline(reference_logz, color="black", linestyle="--", linewidth=1.2)
+    axis.set(xlabel="iteration", ylabel="log Z", title=title)
+    axis.grid(alpha=0.2)
+    visible = values[finite]
+    if len(visible) >= 2:
+        lower, upper = np.percentile(visible, [2, 98])
+        lower = min(float(lower), float(reference_logz))
+        upper = max(float(upper), float(reference_logz))
+        span = max(float(upper - lower), 1e-6)
+        axis.set_ylim(float(lower - 0.1 * span), float(upper + 0.1 * span))
+
 # The full result is an independent fixed-length run. Nothing is printed or
 # transferred to the host inside this loop.
 key = jax.random.key(42)
@@ -185,10 +202,10 @@ for dimension in range(NDIM):
     )
 
 fig, axes = plt.subplots(1, 5, figsize=(19, 3.5))
-axes[0].plot(trace.iteration, trace.logZ, label="ParisMC")
-axes[0].axhline(reference_logz, color="black", linestyle="--", label="analytic")
+axes[0].plot(trace.iteration, trace.logZ, color="#4C78A8", linewidth=1.6, label="ParisMC")
+axes[0].axhline(reference_logz, color="black", linestyle="--", linewidth=1.2, label="analytic")
 axes[0].set(xlabel="iteration", ylabel="log Z", title="Evidence")
-axes[0].legend()
+axes[0].grid(alpha=0.2)
 
 plot_alive_processes(axes[1], trace["live processes"])
 
@@ -197,11 +214,13 @@ axes[2].scatter(mixture_means[:, 0], mixture_means[:, 1], marker="x", color="red
 axes[2].set(xlabel="x0", ylabel="x1", title="Weighted posterior")
 
 for dimension, axis in enumerate(axes[3:]):
-    axis.hist(samples[:, dimension], bins=35, weights=weights, density=True, histtype="step", linewidth=1.8, label="ParisMC")
-    axis.plot(grid, reference_marginals[dimension], "k--", label="analytic")
+    axis.hist(samples[:, dimension], bins=35, weights=weights, density=True, histtype="step", linewidth=1.8, color="#4C78A8", label="ParisMC")
+    axis.plot(grid, reference_marginals[dimension], "k--", linewidth=1.2, label="analytic")
     axis.set(xlabel=f"x{dimension}", ylabel="density", title=f"Marginal {dimension + 1}")
-    axis.legend()
-fig.tight_layout()
+    axis.grid(alpha=0.15)
+handles, labels = axes[0].get_legend_handles_labels()
+fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.04), ncol=2, frameon=False)
+fig.tight_layout(rect=(0, 0, 1, 0.94))
 
 nearest_mode = np.argmin(
     np.sum((samples[:, None, :] - np.asarray(mixture_means)[None, :, :]) ** 2, axis=2),
@@ -489,7 +508,7 @@ def corner_plot(result, title, dimensions=4):
         for column in range(dimensions):
             axis = axes[row, column]
             if row == column:
-                axis.hist(samples[:, column], bins=35, weights=weights, density=True)
+                axis.hist(samples[:, column], bins=35, weights=weights, density=True, color="#4C78A8", alpha=0.75)
                 axis.scatter(paper_target.modes[:, column], np.zeros(10), marker="|", color="black")
             elif row > column:
                 axis.scatter(plot_samples[:, column], plot_samples[:, row], s=4, alpha=0.25, rasterized=True)
@@ -500,8 +519,10 @@ def corner_plot(result, title, dimensions=4):
                 axis.set_xlabel(f"x{column}")
             if column == 0 and row > 0:
                 axis.set_ylabel(f"x{row}")
-    figure.suptitle(title)
-    figure.tight_layout()
+            if row >= column:
+                axis.grid(alpha=0.12)
+    figure.suptitle(title, y=0.995)
+    figure.tight_layout(rect=(0, 0, 1, 0.97))
     return figure
 
 
@@ -538,10 +559,19 @@ def comparison_corner_plot(results, title, dimensions=4):
                 axis.set_xlabel(f"x{column}")
             if column == 0:
                 axis.set_ylabel(f"x{row}")
-            if row == column == 0:
-                axis.legend(fontsize=8, title="Sampler")
-    figure.suptitle(title, y=1.01)
-    figure.tight_layout()
+            axis.grid(alpha=0.12)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    figure.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.965),
+        ncol=len(labels),
+        frameon=False,
+        fontsize=9,
+    )
+    figure.suptitle(title, y=0.995)
+    figure.tight_layout(rect=(0, 0, 1, 0.92))
     return figure
 
 
@@ -625,9 +655,7 @@ original_10d_diagnostic_trace, original_10d_alive_trace = run_original_diagnosti
 )
 
 fig, axes = plt.subplots(1, 2, figsize=(10, 3))
-axes[0].plot(original_10d_diagnostic_trace)
-axes[0].axhline(paper_target.reference_logz, color="black", linestyle="--")
-axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
+plot_evidence_diagnostic(axes[0], original_10d_diagnostic_trace, paper_target.reference_logz)
 plot_alive_processes(axes[1], original_10d_alive_trace)
 plt.tight_layout()
 plt.show()
@@ -742,9 +770,9 @@ trd_10d_diagnostic = blackjax.parismc.trd(
 )
 
 fig, axes = plt.subplots(1, 2, figsize=(10, 3))
-axes[0].plot(np.asarray(trd_10d_diagnostic.info.log_evidence_trace))
-axes[0].axhline(paper_target.reference_logz, color="black", linestyle="--")
-axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
+plot_evidence_diagnostic(
+    axes[0], trd_10d_diagnostic.info.log_evidence_trace, paper_target.reference_logz
+)
 plot_alive_processes(axes[1], trd_10d_diagnostic.info.alive_process_trace)
 plt.tight_layout()
 plt.show()
@@ -840,13 +868,14 @@ if original_10d_result is not None and trd_10d_result is not None:
 
     masses = np.vstack([mode_masses(original_10d_result), mode_masses(trd_10d_result)])
     x = np.arange(10)
-    plt.figure(figsize=(8, 3.5))
-    plt.bar(x - 0.2, masses[0], width=0.4, label="Original")
-    plt.bar(x + 0.2, masses[1], width=0.4, label="TRD")
-    plt.axhline(0.1, color="black", linestyle="--", label="equal-mode mass")
-    plt.xlabel("nearest mixture mode")
-    plt.ylabel("posterior mass")
-    plt.legend()
+    fig, axis = plt.subplots(figsize=(8, 3.8))
+    axis.bar(x - 0.2, masses[0], width=0.4, color="#4C78A8", label="Original ParisMC")
+    axis.bar(x + 0.2, masses[1], width=0.4, color="#E45756", label="TRD-ParisMC")
+    axis.axhline(0.1, color="black", linestyle="--", linewidth=1.2, label="equal-mode mass")
+    axis.set(xlabel="nearest mixture mode", ylabel="posterior mass", xticks=x)
+    axis.grid(axis="y", alpha=0.2)
+    fig.legend(loc="upper center", bbox_to_anchor=(0.5, 1.02), ncol=3, frameon=False)
+    fig.tight_layout(rect=(0, 0, 1, 0.9))
     plt.show()
 
     comparison_corner_plot(
@@ -862,15 +891,16 @@ if original_10d_result is not None and trd_10d_result is not None:
         result_summary("Original ParisMC", original_10d_result),
         result_summary("TRD-ParisMC", trd_10d_result),
     ])
-    plt.figure(figsize=(6, 4))
+    fig, axis = plt.subplots(figsize=(6, 4))
+    method_colors = {"Original ParisMC": "#4C78A8", "TRD-ParisMC": "#E45756"}
     for _, row in tradeoff.iterrows():
-        plt.scatter(row["target evaluations"], abs(row["log Z error"]), s=70)
-        plt.annotate(row["method"], (row["target evaluations"], abs(row["log Z error"])), xytext=(5, 5), textcoords="offset points")
-    plt.yscale("log")
-    plt.xlabel("target evaluations")
-    plt.ylabel("absolute log Z error")
-    plt.title("10D mixture: cost versus evidence accuracy")
-    plt.grid(alpha=0.2)
+        axis.scatter(row["target evaluations"], abs(row["log Z error"]), s=70,
+                     color=method_colors[row["method"]], label=row["method"], zorder=3)
+    axis.set(yscale="log", xlabel="target evaluations", ylabel="absolute log Z error",
+             title="10D mixture: cost versus evidence accuracy")
+    axis.grid(alpha=0.2)
+    fig.legend(loc="upper center", bbox_to_anchor=(0.5, 1.02), ncol=2, frameon=False)
+    fig.tight_layout(rect=(0, 0, 1, 0.9))
     plt.show()
 ```
 
@@ -962,13 +992,14 @@ complex20_diagnostic = blackjax.parismc.trd(
 )
 
 fig, axes = plt.subplots(2, 2, figsize=(10, 6), sharex=True)
-axes[0, 0].plot(complex20_original_logz_trace)
-axes[0, 0].axhline(complex20_target.reference_logz, color="black", linestyle="--")
-axes[0, 0].set(ylabel="log Z", title="Original ParisMC")
+plot_evidence_diagnostic(
+    axes[0, 0], complex20_original_logz_trace, complex20_target.reference_logz, "Original: evidence"
+)
 plot_alive_processes(axes[0, 1], complex20_original_alive_trace, "Original: alive processes")
-axes[1, 0].plot(np.asarray(complex20_diagnostic.info.log_evidence_trace))
-axes[1, 0].axhline(complex20_target.reference_logz, color="black", linestyle="--")
-axes[1, 0].set(xlabel="ParisMC iteration", ylabel="log Z", title="TRD")
+plot_evidence_diagnostic(
+    axes[1, 0], complex20_diagnostic.info.log_evidence_trace,
+    complex20_target.reference_logz, "TRD: evidence"
+)
 plot_alive_processes(
     axes[1, 1],
     complex20_diagnostic.info.alive_process_trace,
@@ -1099,16 +1130,19 @@ display(pd.Series({
 
 complex20_tradeoff = pd.DataFrame(complex20_rows)
 fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+method_colors = {"Original ParisMC": "#4C78A8", "TRD-ParisMC": "#E45756"}
 for _, row in complex20_tradeoff.iterrows():
-    axes[0].scatter(row["target evaluations"], row["absolute log Z error"], s=70, label=row["method"])
-    axes[1].scatter(row["target evaluations"], row["mode-mass L1 error"], s=70, label=row["method"])
+    color = method_colors[row["method"]]
+    axes[0].scatter(row["target evaluations"], row["absolute log Z error"], s=70, color=color, label=row["method"], zorder=3)
+    axes[1].scatter(row["target evaluations"], row["mode-mass L1 error"], s=70, color=color, label=row["method"], zorder=3)
 axes[0].set(xlabel="target evaluations", ylabel="absolute log Z error", yscale="log", title="Evidence accuracy")
 axes[1].set(xlabel="target evaluations", ylabel="mode-mass L1 error", title="Posterior allocation accuracy")
 for axis in axes:
     axis.grid(alpha=0.2)
-    axis.legend()
-fig.suptitle("Complex 20D: cost versus accuracy")
-fig.tight_layout()
+handles, labels = axes[0].get_legend_handles_labels()
+fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.96), ncol=2, frameon=False)
+fig.suptitle("Complex 20D: cost versus accuracy", y=1.04)
+fig.tight_layout(rect=(0, 0, 1, 0.88))
 
 comparison_corner_plot(
     {
@@ -1124,8 +1158,16 @@ mass_table = pd.DataFrame({
     "Original ParisMC": complex20_mode_masses(complex20_original_result),
     "TRD-ParisMC": complex20_mode_masses(complex20_trd_result),
 })
-mass_table.plot.bar(figsize=(9, 4), ylabel="posterior mass", xlabel="mode", title="Complex 20D mode allocation")
-plt.axhline(0.25, color="black", linestyle="--", linewidth=1)
+fig, axis = plt.subplots(figsize=(9, 4))
+mass_table.plot.bar(ax=axis, ylabel="posterior mass", xlabel="mode",
+                    color=["#777777", "#4C78A8", "#E45756"])
+axis.axhline(0.25, color="black", linestyle="--", linewidth=1.2, label="equal-mode mass")
+axis.grid(axis="y", alpha=0.2)
+handles, labels = axis.get_legend_handles_labels()
+axis.get_legend().remove()
+fig.suptitle("Complex 20D mode allocation", y=1.03)
+fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.96), ncol=4, frameon=False)
+fig.tight_layout(rect=(0, 0, 1, 0.86))
 plt.show()
 ```
 
@@ -1192,13 +1234,14 @@ chirp_diagnostic = blackjax.parismc.trd(
 )
 
 fig, axes = plt.subplots(2, 2, figsize=(10, 6), sharex=True)
-axes[0, 0].plot(chirp_original_logz_trace)
-axes[0, 0].axhline(chirp_target.reference_logz, color="black", linestyle="--")
-axes[0, 0].set(ylabel="log Z", title="Original ParisMC")
+plot_evidence_diagnostic(
+    axes[0, 0], chirp_original_logz_trace, chirp_target.reference_logz, "Original: evidence"
+)
 plot_alive_processes(axes[0, 1], chirp_original_alive_trace, "Original: alive processes")
-axes[1, 0].plot(np.asarray(chirp_diagnostic.info.log_evidence_trace))
-axes[1, 0].axhline(chirp_target.reference_logz, color="black", linestyle="--")
-axes[1, 0].set(xlabel="ParisMC iteration", ylabel="log Z", title="TRD")
+plot_evidence_diagnostic(
+    axes[1, 0], chirp_diagnostic.info.log_evidence_trace,
+    chirp_target.reference_logz, "TRD: evidence"
+)
 plot_alive_processes(
     axes[1, 1],
     chirp_diagnostic.info.alive_process_trace,
@@ -1319,16 +1362,19 @@ display(pd.DataFrame(chirp_rows).set_index("method"))
 
 chirp_tradeoff = pd.DataFrame(chirp_rows)
 fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+method_colors = {"Original ParisMC": "#4C78A8", "TRD-ParisMC": "#E45756"}
 for _, row in chirp_tradeoff.iterrows():
-    axes[0].scatter(row["target evaluations"], row["absolute log Z error"], s=70, label=row["method"])
-    axes[1].scatter(row["target evaluations"], row["ridge anchors above 0.5% mass"], s=70, label=row["method"])
+    color = method_colors[row["method"]]
+    axes[0].scatter(row["target evaluations"], row["absolute log Z error"], s=70, color=color, label=row["method"], zorder=3)
+    axes[1].scatter(row["target evaluations"], row["ridge anchors above 0.5% mass"], s=70, color=color, label=row["method"], zorder=3)
 axes[0].set(xlabel="target evaluations", ylabel="absolute log Z error", yscale="log", title="Evidence accuracy")
 axes[1].set(xlabel="target evaluations", ylabel="ridge anchors above 0.5% mass", title="Ridge coverage")
 for axis in axes:
     axis.grid(alpha=0.2)
-    axis.legend()
-fig.suptitle("Chirp-mass ridge 8D: cost versus accuracy")
-fig.tight_layout()
+handles, labels = axes[0].get_legend_handles_labels()
+fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.96), ncol=2, frameon=False)
+fig.suptitle("Chirp-mass ridge 8D: cost versus accuracy", y=1.04)
+fig.tight_layout(rect=(0, 0, 1, 0.88))
 
 reference_physical = chirp_physical(chirp_reference_result.samples)
 fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
@@ -1345,8 +1391,12 @@ for label, result, color in [
     axes[1].scatter(physical[:, 4], physical[:, 5], s=3, alpha=0.12, label=label, color=color)
 axes[0].set(xlabel="m1", ylabel="m2", title="Mass ridge")
 axes[1].set(xlabel="Lambda1", ylabel="Lambda2", title="Tidal ridge")
-axes[0].legend(markerscale=3)
-fig.tight_layout()
+for axis in axes:
+    axis.grid(alpha=0.15)
+handles, labels = axes[0].get_legend_handles_labels()
+fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.02), ncol=3,
+           frameon=False, markerscale=3)
+fig.tight_layout(rect=(0, 0, 1, 0.9))
 
 comparison_corner_plot(
     {
@@ -1404,8 +1454,13 @@ for ax, metric, title in [
     ax.set_yscale('log')
     ax.set(xlabel='', ylabel=metric, title=title)
     ax.tick_params(axis='x', rotation=35)
-    ax.legend(title='')
-fig.tight_layout()
+handles, labels = axes[0].get_legend_handles_labels()
+for ax in axes:
+    legend = ax.get_legend()
+    if legend is not None:
+        legend.remove()
+fig.legend(handles, labels, loc='upper center', bbox_to_anchor=(0.5, 1.02), ncol=3, frameon=False)
+fig.tight_layout(rect=(0, 0, 1, 0.9))
 ```
 
 For each target, the grey bar is original ParisMC, the blue bar is the evaluation-matched extension of the original run, and the red bar is TRD at approximately the same cost as the blue bar. The log scale keeps both small and catastrophic errors visible.
