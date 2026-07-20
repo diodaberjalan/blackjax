@@ -134,16 +134,25 @@ algorithm = blackjax.parismc(
     external_seed_covariances=initial_covariance,
 )
 
+diagnostic_key = jax.random.key(41)
+diagnostic_key, diagnostic_init_key = jax.random.split(diagnostic_key)
+diagnostic_state = algorithm.init(jnp.full(NDIM, 0.5), diagnostic_init_key)
+step = jax.jit(algorithm.step)
+trace = []
+for iteration in range(50):
+    diagnostic_key, step_key = jax.random.split(diagnostic_key)
+    diagnostic_state, info = step(step_key, diagnostic_state)
+    trace.append((iteration + 1, float(info.logZ), int(info.alive_count)))
+trace = pd.DataFrame(trace, columns=["iteration", "logZ", "live processes"])
+
+# The full result is an independent fixed-length run. Nothing is printed or
+# transferred to the host inside this loop.
 key = jax.random.key(42)
 key, init_key = jax.random.split(key)
 state = algorithm.init(jnp.full(NDIM, 0.5), init_key)
-step = jax.jit(algorithm.step)
-trace = []
-for iteration in trange(original_config["max_iterations"], desc="Original ParisMC 2D"):
+for _ in range(original_config["max_iterations"]):
     key, step_key = jax.random.split(key)
-    state, info = step(step_key, state)
-    trace.append((iteration + 1, float(info.logZ), int(info.alive_count)))
-trace = pd.DataFrame(trace, columns=["iteration", "logZ", "live processes"])
+    state, _ = step(step_key, state)
 
 samples, weights = blackjax.parismc.weighted_samples(state)
 samples, weights = np.asarray(samples), np.asarray(weights)
@@ -162,17 +171,20 @@ for dimension in range(NDIM):
         (kernels * normal_integrals[None, :, other_dimension]).sum(axis=1) / reference_z
     )
 
-fig, axes = plt.subplots(1, 4, figsize=(16, 3.5))
+fig, axes = plt.subplots(1, 5, figsize=(19, 3.5))
 axes[0].plot(trace.iteration, trace.logZ, label="ParisMC")
 axes[0].axhline(reference_logz, color="black", linestyle="--", label="analytic")
 axes[0].set(xlabel="iteration", ylabel="log Z", title="Evidence")
 axes[0].legend()
 
-axes[1].hist2d(samples[:, 0], samples[:, 1], bins=45, weights=weights, density=True)
-axes[1].scatter(mixture_means[:, 0], mixture_means[:, 1], marker="x", color="red")
-axes[1].set(xlabel="x0", ylabel="x1", title="Weighted posterior")
+axes[1].plot(trace.iteration, trace["live processes"])
+axes[1].set(xlabel="iteration", ylabel="live processes", title="Process evolution")
 
-for dimension, axis in enumerate(axes[2:]):
+axes[2].hist2d(samples[:, 0], samples[:, 1], bins=45, weights=weights, density=True)
+axes[2].scatter(mixture_means[:, 0], mixture_means[:, 1], marker="x", color="red")
+axes[2].set(xlabel="x0", ylabel="x1", title="Weighted posterior")
+
+for dimension, axis in enumerate(axes[3:]):
     axis.hist(samples[:, dimension], bins=35, weights=weights, density=True, histtype="step", linewidth=1.8, label="ParisMC")
     axis.plot(grid, reference_marginals[dimension], "k--", label="analytic")
     axis.set(xlabel=f"x{dimension}", ylabel="density", title=f"Marginal {dimension + 1}")
@@ -186,9 +198,9 @@ nearest_mode = np.argmin(
 recovered_mode_mass = np.bincount(nearest_mode, weights=weights, minlength=2)
 
 pd.Series({
-    "estimated log Z": trace.logZ.dropna().iloc[-1],
+    "estimated log Z": float(state.last_logZ),
     "analytic log Z": reference_logz,
-    "absolute log Z error": abs(trace.logZ.dropna().iloc[-1] - reference_logz),
+    "absolute log Z error": abs(float(state.last_logZ) - reference_logz),
     "posterior ESS": 1.0 / np.sum(weights**2),
     "mode 0 posterior mass": recovered_mode_mass[0],
     "mode 1 posterior mass": recovered_mode_mass[1],
@@ -561,10 +573,6 @@ original_10d_config = {
     "integral_num": 100_000,
     "cov_jitter": 1e-10,
 }
-# ---------------- FIXED COMPARISON SETTINGS ----------------
-original_stop = {"threshold": 0.01, "interval": 1_000}
-# -----------------------------------------------------------
-
 pd.Series({
     "seed particles": original_10d_config["n_seed"],
     "maximum sequential iterations": original_10d_config["max_iterations"],
@@ -574,17 +582,56 @@ pd.Series({
 })
 ```
 
-#### Step 2b — Run original ParisMC now
+#### Step 2b — Inspect a short original ParisMC evolution
 
-The stopping rule compares evidence estimates every 1,000 iterations. The run
-stops when the absolute change is at most `0.01`, with 10,000 iterations as the
-safety cap. The fresh result is cached only after completion.
+The short run records evidence and live-process counts for plotting. It is not
+used as the benchmark result.
+
+```{code-cell}
+def run_original_diagnostic(logdensity, ndim, config, rng_key, num_steps=50):
+    algorithm = blackjax.parismc(logdensity, **config)
+    rng_key, init_key = jax.random.split(rng_key)
+    state = algorithm.init(jnp.full(ndim, 0.5), init_key)
+    step = jax.jit(algorithm.step)
+    logz_trace, alive_trace = [], []
+    for _ in range(num_steps):
+        rng_key, step_key = jax.random.split(rng_key)
+        state, info = step(step_key, state)
+        logz_trace.append(info.logZ)
+        alive_trace.append(info.alive_count)
+    return np.asarray(logz_trace), np.asarray(alive_trace)
+
+
+ORIGINAL_DIAGNOSTIC_STEPS = 50
+original_10d_diagnostic_trace, original_10d_alive_trace = run_original_diagnostic(
+    paper_target.logdensity,
+    paper_target.ndim,
+    original_10d_config,
+    jax.random.key(20260718),
+    ORIGINAL_DIAGNOSTIC_STEPS,
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3))
+axes[0].plot(original_10d_diagnostic_trace)
+axes[0].axhline(paper_target.reference_logz, color="black", linestyle="--")
+axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
+axes[1].plot(original_10d_alive_trace)
+axes[1].set(xlabel="ParisMC iteration", ylabel="live processes", title="Process evolution")
+plt.tight_layout()
+plt.show()
+```
+
+#### Step 2c — Run the full original ParisMC calculation
+
+The full run uses the configured iteration count without progress printing,
+trace collection, or host scalar reads inside the loop. The fresh result is
+cached only after completion.
 
 ```{code-cell}
 # ---------------- USER RUN CONTROL ----------------
 RUN_ORIGINAL_10D = True  # Set False only when intentionally reusing the cache.
 # --------------------------------------------------
-ORIGINAL_CACHE = Path("parismc_original_gmm10_v4.npz")
+ORIGINAL_CACHE = Path("parismc_original_gmm10_v5.npz")
 original_10d_result = None
 
 if RUN_ORIGINAL_10D:
@@ -596,31 +643,17 @@ if RUN_ORIGINAL_10D:
     key, init_key = jax.random.split(key)
     state = original_algorithm.init(jnp.full(paper_target.ndim, 0.5), init_key)
     step = jax.jit(original_algorithm.step)
-    log_evidence_trace = []
-    stop_log_evidence = None
-    iterations = 0
-    for iteration in trange(original_10d_config["max_iterations"], desc="Original ParisMC 10D"):
+    for _ in range(original_10d_config["max_iterations"]):
         key, step_key = jax.random.split(key)
-        state, info = step(step_key, state)
-        log_evidence_trace.append(info.logZ)
-        iterations = iteration + 1
-        if iteration % original_stop["interval"] == 0:
-            current_stop_logz = float(info.logZ)
-            if (
-                stop_log_evidence is not None
-                and abs(current_stop_logz - stop_log_evidence)
-                <= original_stop["threshold"]
-            ):
-                break
-            stop_log_evidence = current_stop_logz
+        state, _ = step(step_key, state)
     samples, weights = blackjax.parismc.weighted_samples(state)
     original_10d_result = SimpleNamespace(
         samples=samples,
         weights=weights,
-        log_evidence=info.logZ,
+        log_evidence=state.last_logZ,
         total_target_evaluations=state.total_evals,
-        log_evidence_trace=jnp.asarray(log_evidence_trace),
-        iterations=iterations,
+        log_evidence_trace=jnp.empty((0,)),
+        iterations=original_10d_config["max_iterations"],
     )
     np.savez_compressed(
         ORIGINAL_CACHE,
@@ -639,30 +672,20 @@ else:
     print("No original run yet. Set RUN_ORIGINAL_10D=True and rerun this cell.")
 ```
 
-#### Step 2c — Inspect original ParisMC
+#### Step 2d — Inspect original ParisMC
 
 Check the numerical log-evidence error, target-evaluation cost, posterior ESS,
-mode allocation, evidence trace, and corner plot. A useful recovery has a
-stable trace near the analytic line, non-negligible mass in all ten modes, and
-sampled clusters aligned with the red component centres.
+mode allocation, and corner plot. A useful recovery has non-negligible mass in
+all ten modes and sampled clusters aligned with the red component centres.
 
 ```{code-cell}
 if original_10d_result is not None:
     display(pd.DataFrame([result_summary("Original ParisMC", original_10d_result)]))
-    trace = np.asarray(original_10d_result.log_evidence_trace)
-    plt.figure(figsize=(7, 3))
-    plt.plot(trace, label="ParisMC estimate")
-    plt.axhline(paper_target.reference_logz, color="black", linestyle="--", label="analytic value")
-    plt.xlabel("sequential iteration")
-    plt.ylabel("log Z")
-    plt.legend()
-    plt.show()
-
     display(pd.Series(mode_masses(original_10d_result), name="posterior mass", index=[f"mode {i}" for i in range(10)]))
     corner_plot(original_10d_result, "Original ParisMC posterior: first four dimensions");
 ```
 
-#### Step 2d — Configure the TRD extension
+#### Step 2e — Configure the TRD extension
 
 The standard 10D configuration uses 1,280 tempered particles and derives the
 remaining dimension-dependent settings automatically. The finalizer derives
@@ -682,7 +705,7 @@ pd.Series({
 })
 ```
 
-#### Step 2e — Inspect a short TRD evolution
+#### Step 2f — Inspect a short TRD evolution
 
 Run a small number of ParisMC iterations with diagnostics enabled. This run is
 only for inspecting the evolution; its posterior is not used in the comparison.
@@ -716,7 +739,7 @@ plt.tight_layout()
 plt.show()
 ```
 
-#### Step 2f — Run the full TRD calculation
+#### Step 2g — Run the full TRD calculation
 
 Execute this cell to run the complete TRD workflow: tempered initialization, ParisMC exploration, defensive importance sampling, and MCMC relaxation. It writes a separate cache after completion, so the original and TRD results remain independent.
 
@@ -781,7 +804,7 @@ else:
     print("No TRD run yet. Set RUN_TRD_10D=True and rerun this cell.")
 ```
 
-#### Step 2g — Inspect TRD and compare both live runs
+#### Step 2h — Inspect TRD and compare both live runs
 
 The first outputs diagnose TRD alone, including the cost split and acceptance rate. The final table compares both freshly generated results using identical definitions of log-evidence accuracy, ESS, evaluation cost, and mode coverage; the bar chart makes mode imbalance directly visible.
 
@@ -883,10 +906,6 @@ complex20_original_config = blackjax.parismc.original_recommended_config(
     expected_num_modes=complex20_expected_modes,
     init_cov_scale=complex20_initial_covariance,
 )
-# ---------------- FIXED COMPARISON SETTINGS ----------------
-complex20_original_stop = {"threshold": 0.01, "warmup": 1_000, "patience": 8}
-# -----------------------------------------------------------
-
 complex20_trd_config = blackjax.parismc.trd_config(complex20_target.ndim)
 # No target-specific TRD override. Section 3 contains the user-adjustable block.
 
@@ -907,6 +926,13 @@ below is produced by a separate run.
 
 ```{code-cell}
 COMPLEX20_DIAGNOSTIC_STEPS = 50
+complex20_original_logz_trace, complex20_original_alive_trace = run_original_diagnostic(
+    complex20_target.logdensity,
+    complex20_target.ndim,
+    complex20_original_config,
+    jax.random.key(20260723),
+    COMPLEX20_DIAGNOSTIC_STEPS,
+)
 complex20_diagnostic_config = replace(
     complex20_trd_config,
     max_iterations=COMPLEX20_DIAGNOSTIC_STEPS,
@@ -924,12 +950,17 @@ complex20_diagnostic = blackjax.parismc.trd(
     diagnostics=True,
 )
 
-fig, axes = plt.subplots(1, 2, figsize=(10, 3))
-axes[0].plot(np.asarray(complex20_diagnostic.info.log_evidence_trace))
-axes[0].axhline(complex20_target.reference_logz, color="black", linestyle="--")
-axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
-axes[1].plot(np.asarray(complex20_diagnostic.info.alive_process_trace))
-axes[1].set(xlabel="ParisMC iteration", ylabel="live processes", title="Process evolution")
+fig, axes = plt.subplots(2, 2, figsize=(10, 6), sharex=True)
+axes[0, 0].plot(complex20_original_logz_trace)
+axes[0, 0].axhline(complex20_target.reference_logz, color="black", linestyle="--")
+axes[0, 0].set(ylabel="log Z", title="Original ParisMC")
+axes[0, 1].plot(complex20_original_alive_trace)
+axes[0, 1].set(ylabel="live processes", title="Original ParisMC")
+axes[1, 0].plot(np.asarray(complex20_diagnostic.info.log_evidence_trace))
+axes[1, 0].axhline(complex20_target.reference_logz, color="black", linestyle="--")
+axes[1, 0].set(xlabel="ParisMC iteration", ylabel="log Z", title="TRD")
+axes[1, 1].plot(np.asarray(complex20_diagnostic.info.alive_process_trace))
+axes[1, 1].set(xlabel="ParisMC iteration", ylabel="live processes", title="TRD")
 plt.tight_layout()
 plt.show()
 ```
@@ -941,7 +972,7 @@ per-iteration host transfers and callback overhead.
 # ---------------- USER RUN CONTROL ----------------
 RUN_COMPLEX20 = True
 # --------------------------------------------------
-COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v1.npz")
+COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v2.npz")
 COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v6.npz")
 
 if RUN_COMPLEX20:
@@ -954,35 +985,18 @@ if RUN_COMPLEX20:
         jnp.full(complex20_target.ndim, 0.5), complex20_init_key
     )
     complex20_step = jax.jit(complex20_original_algorithm.step)
-    complex20_trace = []
-    complex20_stable = 0
-    complex20_last_logz_iteration = -1
-    for iteration in trange(
-        complex20_original_config["max_iterations"], desc="Original ParisMC Complex 20D"
-    ):
+    for _ in range(complex20_original_config["max_iterations"]):
         complex20_key, complex20_step_key = jax.random.split(complex20_key)
-        complex20_state, complex20_info = complex20_step(complex20_step_key, complex20_state)
-        complex20_trace.append(complex20_info.logZ)
-        fresh_logz = int(complex20_state.last_logZ_iter) > complex20_last_logz_iteration
-        if fresh_logz:
-            complex20_last_logz_iteration = int(complex20_state.last_logZ_iter)
-        if fresh_logz and iteration + 1 >= complex20_original_stop["warmup"]:
-            complex20_stable = (
-                complex20_stable + 1
-                if float(complex20_info.dlogZ) <= complex20_original_stop["threshold"]
-                else 0
-            )
-            if complex20_stable >= complex20_original_stop["patience"]:
-                break
+        complex20_state, _ = complex20_step(complex20_step_key, complex20_state)
     complex20_original_samples, complex20_original_weights = blackjax.parismc.weighted_samples(
         complex20_state
     )
     complex20_original_result = SimpleNamespace(
         samples=complex20_original_samples,
         weights=complex20_original_weights,
-        log_evidence=complex20_info.logZ,
+        log_evidence=complex20_state.last_logZ,
         total_target_evaluations=complex20_state.total_evals,
-        log_evidence_trace=jnp.asarray(complex20_trace),
+        log_evidence_trace=jnp.empty((0,)),
     )
     np.savez_compressed(
         COMPLEX20_ORIGINAL_CACHE,
@@ -1130,14 +1144,7 @@ chirp_original_config = blackjax.parismc.original_recommended_config(
     expected_num_modes=1,
     init_cov_scale=chirp_initial_covariance,
 )
-# ---------------- FIXED COMPARISON SETTINGS ----------------
 chirp_original_config["max_iterations"] = 3_100
-chirp_original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
-chirp_original_stop["warmup"] = max(
-    chirp_original_config["max_iterations"] + 1,
-    int(chirp_original_config["alpha"]),
-)
-# -----------------------------------------------------------
 
 chirp_trd_config = blackjax.parismc.trd_config(chirp_target.ndim)
 # No target-specific TRD override. Section 3 contains the user-adjustable block.
@@ -1147,6 +1154,13 @@ Inspect a short evolution before running the full calculation.
 
 ```{code-cell}
 CHIRP8_DIAGNOSTIC_STEPS = 50
+chirp_original_logz_trace, chirp_original_alive_trace = run_original_diagnostic(
+    chirp_target.logdensity,
+    chirp_target.ndim,
+    chirp_original_config,
+    jax.random.key(20260725),
+    CHIRP8_DIAGNOSTIC_STEPS,
+)
 chirp_diagnostic_config = replace(
     chirp_trd_config,
     max_iterations=CHIRP8_DIAGNOSTIC_STEPS,
@@ -1164,12 +1178,17 @@ chirp_diagnostic = blackjax.parismc.trd(
     diagnostics=True,
 )
 
-fig, axes = plt.subplots(1, 2, figsize=(10, 3))
-axes[0].plot(np.asarray(chirp_diagnostic.info.log_evidence_trace))
-axes[0].axhline(chirp_target.reference_logz, color="black", linestyle="--")
-axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
-axes[1].plot(np.asarray(chirp_diagnostic.info.alive_process_trace))
-axes[1].set(xlabel="ParisMC iteration", ylabel="live processes", title="Process evolution")
+fig, axes = plt.subplots(2, 2, figsize=(10, 6), sharex=True)
+axes[0, 0].plot(chirp_original_logz_trace)
+axes[0, 0].axhline(chirp_target.reference_logz, color="black", linestyle="--")
+axes[0, 0].set(ylabel="log Z", title="Original ParisMC")
+axes[0, 1].plot(chirp_original_alive_trace)
+axes[0, 1].set(ylabel="live processes", title="Original ParisMC")
+axes[1, 0].plot(np.asarray(chirp_diagnostic.info.log_evidence_trace))
+axes[1, 0].axhline(chirp_target.reference_logz, color="black", linestyle="--")
+axes[1, 0].set(xlabel="ParisMC iteration", ylabel="log Z", title="TRD")
+axes[1, 1].plot(np.asarray(chirp_diagnostic.info.alive_process_trace))
+axes[1, 1].set(xlabel="ParisMC iteration", ylabel="live processes", title="TRD")
 plt.tight_layout()
 plt.show()
 ```
@@ -1181,7 +1200,7 @@ used in the comparisons below.
 # ---------------- USER RUN CONTROL ----------------
 RUN_CHIRP8 = True
 # --------------------------------------------------
-CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_iter3100_v3.npz")
+CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_iter3100_v4.npz")
 CHIRP_TRD_CACHE = Path("parismc_trd_chirp8_standard18_v2.npz")
 
 if RUN_CHIRP8:
@@ -1194,40 +1213,24 @@ if RUN_CHIRP8:
         jnp.full(chirp_target.ndim, 0.5), chirp_init_key
     )
     chirp_step = jax.jit(chirp_original.step)
-    chirp_trace, chirp_stable = [], 0
-    chirp_last_logz_iteration = -1
-    for iteration in trange(
-        chirp_original_config["max_iterations"], desc="Original ParisMC chirp ridge 8D"
-    ):
+    for _ in range(chirp_original_config["max_iterations"]):
         chirp_key, chirp_step_key = jax.random.split(chirp_key)
-        chirp_state, chirp_info = chirp_step(chirp_step_key, chirp_state)
-        chirp_trace.append(chirp_info.logZ)
-        fresh_logz = int(chirp_state.last_logZ_iter) > chirp_last_logz_iteration
-        if fresh_logz:
-            chirp_last_logz_iteration = int(chirp_state.last_logZ_iter)
-        if fresh_logz and iteration + 1 >= chirp_original_stop["warmup"]:
-            chirp_stable = (
-                chirp_stable + 1
-                if float(chirp_info.dlogZ) <= chirp_original_stop["threshold"]
-                else 0
-            )
-            if chirp_stable >= chirp_original_stop["patience"]:
-                break
+        chirp_state, _ = chirp_step(chirp_step_key, chirp_state)
     chirp_samples, chirp_weights = blackjax.parismc.weighted_samples(chirp_state)
     chirp_original_result = SimpleNamespace(
         samples=chirp_samples,
         weights=chirp_weights,
-        log_evidence=chirp_info.logZ,
+        log_evidence=chirp_state.last_logZ,
         total_target_evaluations=chirp_state.total_evals,
-        log_evidence_trace=jnp.asarray(chirp_trace),
+        log_evidence_trace=jnp.empty((0,)),
     )
     np.savez_compressed(
         CHIRP_ORIGINAL_CACHE,
         samples=np.asarray(chirp_samples),
         weights=np.asarray(chirp_weights),
-        log_evidence=float(chirp_info.logZ),
+        log_evidence=float(chirp_state.last_logZ),
         total_target_evaluations=int(chirp_state.total_evals),
-        log_evidence_trace=np.asarray(chirp_trace),
+        log_evidence_trace=np.empty((0,)),
     )
 
     chirp_workflow = blackjax.parismc.trd(
