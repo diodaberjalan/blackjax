@@ -682,14 +682,47 @@ pd.Series({
 })
 ```
 
-#### Step 2e — Run TRD-ParisMC now
+#### Step 2e — Inspect a short TRD evolution
+
+Run a small number of ParisMC iterations with diagnostics enabled. This run is
+only for inspecting the evolution; its posterior is not used in the comparison.
+
+```{code-cell}
+TRD_DIAGNOSTIC_STEPS = 50
+trd_10d_diagnostic_config = replace(
+    trd_10d_config,
+    max_iterations=TRD_DIAGNOSTIC_STEPS,
+    convergence_warmup=TRD_DIAGNOSTIC_STEPS + 1,
+    reseed_enabled=False,
+    low_ess_handoff_enabled=False,
+)
+trd_10d_diagnostic = blackjax.parismc.trd(
+    paper_target.logdensity,
+    paper_target.ndim,
+    config=trd_10d_diagnostic_config,
+).run(
+    jax.random.key(20260719),
+    jnp.full(paper_target.ndim, 0.5),
+    diagnostics=True,
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3))
+axes[0].plot(np.asarray(trd_10d_diagnostic.info.log_evidence_trace))
+axes[0].axhline(paper_target.reference_logz, color="black", linestyle="--")
+axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
+axes[1].plot(np.asarray(trd_10d_diagnostic.info.alive_process_trace))
+axes[1].set(xlabel="ParisMC iteration", ylabel="live processes", title="Process evolution")
+plt.tight_layout()
+plt.show()
+```
+
+#### Step 2f — Run the full TRD calculation
 
 Execute this cell to run the complete TRD workflow: tempered initialization, ParisMC exploration, defensive importance sampling, and MCMC relaxation. It writes a separate cache after completion, so the original and TRD results remain independent.
 
 ```{code-cell}
 # ---------------- USER RUN CONTROL ----------------
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
-TRD_10D_DIAGNOSTICS = True  # False removes per-iteration host diagnostics.
 # --------------------------------------------------
 TRD_CACHE = Path("parismc_trd_gmm10_v12.npz")
 trd_10d_result = None
@@ -700,25 +733,10 @@ if RUN_TRD_10D:
         paper_target.ndim,
         config=trd_10d_config,
     )
-    if TRD_10D_DIAGNOSTICS:
-        print("Running TRD: tempered initialization, ParisMC exploration, then posterior finalization.")
-    progress_bars = {}
-
-    def show_trd_progress(phase, completed, total):
-        if phase not in progress_bars:
-            progress_bars[phase] = tqdm(total=total, desc=f"TRD {phase}")
-        bar = progress_bars[phase]
-        bar.total = total
-        bar.update(max(0, completed - bar.n))
-        bar.refresh()
-        if completed >= total:
-            bar.close()
-
     workflow_result = trd_algorithm.run(
         jax.random.key(20260720),
         jnp.full(paper_target.ndim, 0.5),
-        progress_fn=show_trd_progress,
-        diagnostics=TRD_10D_DIAGNOSTICS,
+        diagnostics=False,
     )
     trd_10d_result = SimpleNamespace(
         samples=workflow_result.samples,
@@ -763,7 +781,7 @@ else:
     print("No TRD run yet. Set RUN_TRD_10D=True and rerun this cell.")
 ```
 
-#### Step 2f — Inspect TRD and compare both live runs
+#### Step 2g — Inspect TRD and compare both live runs
 
 The first outputs diagnose TRD alone, including the cost split and acceptance rate. The final table compares both freshly generated results using identical definitions of log-evidence accuracy, ESS, evaluation cost, and mode coverage; the bar chart makes mode imbalance directly visible.
 
@@ -884,26 +902,49 @@ display(pd.Series({
 Run both workflows. These are independent live calculations and use separate
 cache files.
 
+First inspect 50 ParisMC iterations with diagnostics enabled. The full result
+below is produced by a separate run.
+
+```{code-cell}
+COMPLEX20_DIAGNOSTIC_STEPS = 50
+complex20_diagnostic_config = replace(
+    complex20_trd_config,
+    max_iterations=COMPLEX20_DIAGNOSTIC_STEPS,
+    convergence_warmup=COMPLEX20_DIAGNOSTIC_STEPS + 1,
+    reseed_enabled=False,
+    low_ess_handoff_enabled=False,
+)
+complex20_diagnostic = blackjax.parismc.trd(
+    complex20_target.logdensity,
+    complex20_target.ndim,
+    config=complex20_diagnostic_config,
+).run(
+    jax.random.key(20260724),
+    jnp.full(complex20_target.ndim, 0.5),
+    diagnostics=True,
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3))
+axes[0].plot(np.asarray(complex20_diagnostic.info.log_evidence_trace))
+axes[0].axhline(complex20_target.reference_logz, color="black", linestyle="--")
+axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
+axes[1].plot(np.asarray(complex20_diagnostic.info.alive_process_trace))
+axes[1].set(xlabel="ParisMC iteration", ylabel="live processes", title="Process evolution")
+plt.tight_layout()
+plt.show()
+```
+
+Now run the full configurations. TRD diagnostics are disabled to avoid
+per-iteration host transfers and callback overhead.
+
 ```{code-cell}
 # ---------------- USER RUN CONTROL ----------------
 RUN_COMPLEX20 = True
-COMPLEX20_TRD_DIAGNOSTICS = True  # False removes per-iteration host diagnostics.
 # --------------------------------------------------
 COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v1.npz")
 COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v6.npz")
 
 if RUN_COMPLEX20:
-    complex20_progress_bars = {}
-
-    def show_complex20_progress(phase, completed, total):
-        if phase not in complex20_progress_bars:
-            complex20_progress_bars[phase] = tqdm(total=total, desc=f"Complex 20D {phase}")
-        bar = complex20_progress_bars[phase]
-        bar.total = total
-        bar.update(max(0, completed - bar.n))
-        if completed >= total:
-            bar.close()
-
     complex20_original_algorithm = blackjax.parismc(
         complex20_target.logdensity, **complex20_original_config
     )
@@ -957,8 +998,7 @@ if RUN_COMPLEX20:
     ).run(
         jax.random.key(20260726),
         jnp.full(complex20_target.ndim, 0.5),
-        progress_fn=show_complex20_progress,
-        diagnostics=COMPLEX20_TRD_DIAGNOSTICS,
+        diagnostics=False,
     )
     complex20_trd_result = SimpleNamespace(
         samples=complex20_workflow.samples,
@@ -1103,10 +1143,43 @@ chirp_trd_config = blackjax.parismc.trd_config(chirp_target.ndim)
 # No target-specific TRD override. Section 3 contains the user-adjustable block.
 ```
 
+Inspect a short evolution before running the full calculation.
+
+```{code-cell}
+CHIRP8_DIAGNOSTIC_STEPS = 50
+chirp_diagnostic_config = replace(
+    chirp_trd_config,
+    max_iterations=CHIRP8_DIAGNOSTIC_STEPS,
+    convergence_warmup=CHIRP8_DIAGNOSTIC_STEPS + 1,
+    reseed_enabled=False,
+    low_ess_handoff_enabled=False,
+)
+chirp_diagnostic = blackjax.parismc.trd(
+    chirp_target.logdensity,
+    chirp_target.ndim,
+    config=chirp_diagnostic_config,
+).run(
+    jax.random.key(20260726),
+    jnp.full(chirp_target.ndim, 0.5),
+    diagnostics=True,
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3))
+axes[0].plot(np.asarray(chirp_diagnostic.info.log_evidence_trace))
+axes[0].axhline(chirp_target.reference_logz, color="black", linestyle="--")
+axes[0].set(xlabel="ParisMC iteration", ylabel="log Z", title="Evidence evolution")
+axes[1].plot(np.asarray(chirp_diagnostic.info.alive_process_trace))
+axes[1].set(xlabel="ParisMC iteration", ylabel="live processes", title="Process evolution")
+plt.tight_layout()
+plt.show()
+```
+
+The full TRD run disables diagnostics. Its returned posterior and evidence are
+used in the comparisons below.
+
 ```{code-cell}
 # ---------------- USER RUN CONTROL ----------------
 RUN_CHIRP8 = True
-CHIRP8_TRD_DIAGNOSTICS = True  # False removes per-iteration host diagnostics.
 # --------------------------------------------------
 CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_iter3100_v3.npz")
 CHIRP_TRD_CACHE = Path("parismc_trd_chirp8_standard18_v2.npz")
@@ -1157,23 +1230,12 @@ if RUN_CHIRP8:
         log_evidence_trace=np.asarray(chirp_trace),
     )
 
-    chirp_progress_bars = {}
-    def show_chirp_progress(phase, completed, total):
-        if phase not in chirp_progress_bars:
-            chirp_progress_bars[phase] = tqdm(total=total, desc=f"Chirp 8D {phase}")
-        bar = chirp_progress_bars[phase]
-        bar.total = total
-        bar.update(max(0, completed - bar.n))
-        if completed >= total:
-            bar.close()
-
     chirp_workflow = blackjax.parismc.trd(
         chirp_target.logdensity, chirp_target.ndim, config=chirp_trd_config
     ).run(
         jax.random.key(20260728),
         jnp.full(chirp_target.ndim, 0.5),
-        progress_fn=show_chirp_progress,
-        diagnostics=CHIRP8_TRD_DIAGNOSTICS,
+        diagnostics=False,
     )
     chirp_trd_result = SimpleNamespace(
         samples=chirp_workflow.samples,
