@@ -158,9 +158,9 @@ ParisMC, and finalizer counts separately so the budget invariant can be checked
 directly.
 
 Use raw ParisMC when the original weighted transition is the object of study.
-TRD is intended for cases where repeated raw runs show incomplete mode
-coverage, persistent weight concentration, or biased marginals. Compare methods
-using repeated keys and approximately matched target-evaluation counts.
+Consider TRD when repeated raw runs show incomplete mode coverage, persistent
+weight concentration, or biased marginals. Compare methods using repeated keys
+and approximately matched target-evaluation counts.
 
-The executable {doc}`examples/parismc` tutorial demonstrates both APIs and a
-cost-matched comparison on analytic targets.
+See {doc}`examples/parismc` for executable API examples and cost-matched
+comparisons on analytic targets.

@@ -11,9 +11,9 @@ algorithm = blackjax.parismc(logdensity_fn, **config)
 ```
 
 This selects top-density LHS seeds, the original weight-based `single` merge
-rule, and its latter-50% evidence window. BlackJAX deliberately retains valid
-unit-cube rejection rather than accepting out-of-bounds proposals as the
-upstream implementation can. Supply `external_seed_covariances` with shape
+rule, and its latter-50% evidence window. BlackJAX rejects proposals outside
+the unit cube; the upstream implementation can accept them. Supply
+`external_seed_covariances` with shape
 `(n_seed, ndim, ndim)` when each process needs a distinct initial covariance.
 
 ParisMC is a JAX implementation of Parallel Adaptive Reweighting Importance
@@ -49,8 +49,7 @@ but it is not a line-for-line port of
 
 - State is a fixed-shape `ParisMCState` pytree. Preallocated arrays and masks
   make the transition compatible with `jax.jit`, `jax.vmap`, and accelerators.
-- Proposal generation and process updates are batched with JAX primitives
-  rather than Python multiprocessing.
+- Proposal generation and process updates use batched JAX primitives.
 - Proposal denominators are maintained in log space. Unsafe rolling
   subtraction triggers an exact window repair, preventing silent underflow in
   high dimensions.
@@ -60,9 +59,9 @@ but it is not a line-for-line port of
 - Mahalanobis, symmetric-KL, and unscented Jensen-Shannon merge rules are
   available. An explicit `merge_dist=4.0` provides the reference-compatible
   Mahalanobis threshold.
-- Covariance validity uses a conservative log-determinant floor of `-100`
-  rather than the reference code's `-500`, plus diagonal jitter and finite-value
-  guards.
+- Covariance validity uses a conservative log-determinant floor of `-100`;
+  the reference code uses `-500`. Diagonal jitter and finite-value guards are
+  also applied.
 
 These changes preserve the adaptive importance-sampling mechanism while making
 the transition functional and numerically stable on CPU, GPU, and TPU.

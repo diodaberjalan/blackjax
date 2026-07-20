@@ -12,31 +12,16 @@ kernelspec:
 
 # ParisMC in BlackJAX: original algorithm and TRD extension
 
-This tutorial shows how to run ParisMC in BlackJAX and how to use the TRD
-extension. It is written for readers who use MCMC or nested sampling in
-practice: the emphasis is on configuration, execution, diagnostics, and cost
-rather than on introducing posterior or evidence calculations.
-
-By the end, you will be able to:
-
-1. run the corrected original ParisMC configuration through `init` and `step`;
-2. construct every TRD setting explicitly and predict its evaluation bound;
-3. compare posterior geometry, mode allocation, evidence error, and target
-   evaluations on analytic examples; and
-4. distinguish a longer original ParisMC run from the change in workflow made
-   by TRD.
-
-Sections 1--3 introduce the interfaces and budget. Section 4 is the central
-10D experiment. The later targets stress high-dimensional mode allocation and
-a curved ridge, then place those live examples beside the completed 18-target
-benchmark.
+BlackJAX provides the original ParisMC algorithm and the TRD extension. The
+examples report posterior geometry, mode allocation, log-evidence, and
+target-evaluation cost on analytic targets.
 
 - `blackjax.parismc(...)` runs the algorithm from the original ParisMC project.
 - `blackjax.parismc.trd(...)` wraps ParisMC with tempered initialization and a relaxed defensive-importance-sampling finalizer.
 
-We begin with a two-dimensional example whose exact answer is known. This lets us check the implementation directly. We then try several harder examples and compare three runs: original ParisMC, original ParisMC with more computation, and TRD.
-
-> The 2D verification and the complete 10D original/TRD comparison run directly. The 10D cells are intended for a GPU; the progress bar makes the longer original ParisMC stage visible. On CPU, the full original configuration can take hours.
+The 2D example has an exact reference. The 10D mixture, Complex 20D target,
+and 8D chirp ridge compare original ParisMC with TRD. The longer examples can
+take hours on CPU; their progress bars report each active stage.
 
 ## Original ParisMC reference
 
@@ -60,7 +45,7 @@ from tqdm.auto import tqdm, trange
 REPO = Path.cwd().resolve()
 while REPO != REPO.parent and not (REPO / 'benchmarks' / 'parismc_modes').exists():
     REPO = REPO.parent
-assert (REPO / 'benchmarks' / 'parismc_modes').exists(), 'Run this tutorial inside the repository.'
+assert (REPO / 'benchmarks' / 'parismc_modes').exists(), 'Run this notebook inside the repository.'
 sys.path.insert(0, str(REPO))
 
 import blackjax
@@ -86,7 +71,9 @@ pd.Series(original_config, name='effective value').to_frame()
 
 ### Define, run, and check the mixture
 
-The two components have equal shape and sit well inside the unit square. Their finite-box integrals and one-dimensional marginals are computed directly, rather than estimated from another sampler. The plots therefore test the ParisMC posterior and `logZ` output against known references.
+The two components have equal shape and sit well inside the unit square. Their
+finite-box integrals and one-dimensional marginals are available analytically,
+so the posterior plots and `logZ` estimate have known references.
 
 ```{code-cell}
 mixture_means = jnp.array([[0.3, 0.3], [0.7, 0.7]])
@@ -218,8 +205,8 @@ The original method can work well by itself, as the analytic example demonstrate
 The later comparison also gives original ParisMC approximately the same number of target evaluations as TRD. This checks whether an observed improvement comes from the workflow or simply from spending more likelihood evaluations.
 
 The configuration below is the standard policy used by the completed 18-target
-benchmark. The dimension-dependent expressions are deliberately visible; no
-preset or target-name switch is loaded. Tempering uses `128 * ndim` particles.
+benchmark. The configuration shows each dimension-dependent expression.
+Tempering uses `128 * ndim` particles.
 After removing the lowest-density 10 percent, standardized farthest-point
 selection preserves geometrically separated seeds. Each seed covariance uses
 nearby tempered particles, with 20 percent shrinkage toward its diagonal.
@@ -328,7 +315,10 @@ pd.Series({
 
 ## 4. Recover the original 10D Gaussian-mixture example
 
-This section is a complete live experiment rather than a precomputed claim. Each operation is a separate cell: define the target, establish its reference, edit both configurations, run both algorithms, and diagnose their fresh results. The defaults perform the full calculation. Expect several minutes on a suitable GPU and potentially hours on CPU; local caches are written only so plots can be revisited afterward.
+The 10D experiment defines the target and analytic reference, configures both
+algorithms, runs them, and compares their fresh results. The default settings
+perform the full calculation. Local caches allow the plots to be regenerated
+without repeating a completed run.
 
 ### Step 1 — Define the target and its reference log-evidence
 
@@ -486,9 +476,8 @@ corner_plot(reference_result, "Reference mixture: first four dimensions");
 
 #### Step 2a — Configure original ParisMC
 
-The latest comparison benchmark applies the original repository's recommended
-dimension scaling while retaining its original single-merge behavior. Every
-effective value is written below rather than loaded from a preset. Increasing
+The original configuration uses the reference repository's dimension scaling
+and `single` merge behavior. The effective values are shown below. Increasing
 `gamma` moves more work into parallel proposals per sequential iteration;
 `max_iterations` is only a safety cap because the run checks convergence.
 
@@ -580,7 +569,10 @@ else:
 
 #### Step 2c — Inspect original ParisMC
 
-This cell shows the numerical log-evidence comparison, target-evaluation cost, posterior ESS, mode allocation, log-evidence trace, and a posterior corner plot. A useful recovery has a stable trace near the analytic line, non-negligible mass in all ten modes, and red centres aligned with sampled clusters.
+Check the numerical log-evidence error, target-evaluation cost, posterior ESS,
+mode allocation, evidence trace, and corner plot. A useful recovery has a
+stable trace near the analytic line, non-negligible mass in all ten modes, and
+sampled clusters aligned with the red component centres.
 
 ```{code-cell}
 if original_10d_result is not None:
@@ -820,9 +812,9 @@ if original_10d_result is not None and trd_10d_result is not None:
 
 ## 5. Run the four-mode Complex 20D target
 
-This second live example tests discovery and posterior allocation across four
-narrow Gaussian modes in 20 dimensions. The target is the versioned
-`Complex 20D` benchmark and has an analytic finite-cube reference evidence.
+The versioned `Complex 20D` benchmark has four narrow Gaussian modes and an
+analytic finite-cube reference evidence. The comparison reports evidence,
+mode allocation, target-evaluation cost, and four-dimensional corner plots.
 
 ```{code-cell}
 from benchmarks.parismc_modes.targets import make_targets
@@ -855,10 +847,9 @@ remainder on dimension-scaled MCMC, capped at 2,000 chains. Its posterior
 groups are weighted by their measured ESS. Batched proposal evaluation keeps
 the point-by-component calculation bounded in GPU memory.
 
-For this target, keep the dimension-scaled original configuration intact. This
-makes the comparison show the public original workflow rather than a
-target-specific evaluation-matched variant. Convergence is checked only when
-ParisMC has produced a fresh evidence update.
+For this target, the original run uses the public dimension-scaled
+configuration without target-specific evaluation matching. Convergence is
+checked only when ParisMC has produced a fresh evidence update.
 
 ```{code-cell}
 complex20_original_config = blackjax.parismc.original_recommended_config(
