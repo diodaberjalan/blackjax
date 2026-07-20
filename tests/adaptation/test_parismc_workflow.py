@@ -89,6 +89,22 @@ class TestParisMCWorkflow(BlackJAXTest):
 
         self.assertEqual(set(map(int, indices)), {0, 3})
 
+    def test_standardized_farthest_tempered_seeds_use_local_covariances(self):
+        config = replace(
+            _small_config().tempered,
+            seed_selection_strategy="standardized_farthest",
+            seed_quality_quantile=0.0,
+            local_covariance_neighbours=4,
+        )
+        result = parismc_workflow.tempered_initialization(
+            self.next_key(), _bimodal_logdensity, 2, 4, config
+        )
+
+        self.assertEqual(result.seed_covariances.shape, (4, 2, 2))
+        self.assertFalse(
+            bool(jnp.allclose(result.seed_covariances[0], result.seed_covariances[1]))
+        )
+
     def test_configuration_validation(self):
         config = _small_config()
         invalid = parismc_workflow.ParisMCWorkflowConfig(
@@ -182,15 +198,6 @@ class TestParisMCWorkflow(BlackJAXTest):
 
         parismc_evaluations = int(result.parismc_state.total_evals)
         alive_count = int(jnp.sum(result.parismc_state.alive))
-        overhead = 1
-        if parismc_evaluations > alive_count + 3:
-            overhead += alive_count
-        budget = blackjax.parismc.trd_budget(
-            parismc_evaluations,
-            2,
-            requested_mcmc_steps=config.finalizer.num_mcmc_steps,
-            overhead_evaluations=overhead,
-        )
         tempered_evaluations = config.tempered.num_particles * (
             1
             + int(result.info.tempering_steps)
@@ -198,6 +205,16 @@ class TestParisMCWorkflow(BlackJAXTest):
                 3
                 + config.tempered.num_mcmc_steps * config.tempered.num_integration_steps
             )
+        )
+        exploration_evaluations = tempered_evaluations + parismc_evaluations
+        overhead = 1
+        if exploration_evaluations > alive_count + 3:
+            overhead += alive_count
+        budget = blackjax.parismc.trd_budget(
+            exploration_evaluations,
+            2,
+            requested_mcmc_steps=config.finalizer.num_mcmc_steps,
+            overhead_evaluations=overhead,
         )
         self.assertGreater(result.samples.shape[0], budget.num_mcmc_chains)
         self.assertLessEqual(
@@ -210,6 +227,7 @@ class TestParisMCWorkflow(BlackJAXTest):
             - parismc_evaluations,
             budget.target_evaluations,
         )
+        self.assertLess(budget.target_evaluations, exploration_evaluations)
 
     def test_workflow_accepts_original_single_merge_strategy(self):
         config = replace(

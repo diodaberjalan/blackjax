@@ -84,6 +84,11 @@ class TemperedInitializationConfig:
     seed_diversity_radius
         Minimum Euclidean separation used for the first density-ordered seed
         pass. Remaining slots are then filled in density order.
+    seed_selection_strategy
+        ``"density_diverse"`` uses the radius-based selection above.
+        ``"standardized_farthest"`` reproduces the high-dimensional benchmark:
+        discard the lowest-density tail, then select farthest points in
+        posterior-standardized coordinates.
     """
 
     num_particles: int = 512
@@ -93,6 +98,10 @@ class TemperedInitializationConfig:
     target_ess: float = 0.8
     step_size: float = 0.03
     seed_diversity_radius: float = 0.15
+    seed_selection_strategy: str = "density_diverse"
+    seed_quality_quantile: float = 0.10
+    local_covariance_neighbours: int | None = None
+    local_covariance_shrinkage: float = 0.20
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +369,20 @@ def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
         raise ValueError("tempered num_particles must be at least n_seed")
     if config.tempered.seed_diversity_radius < 0.0:
         raise ValueError("seed_diversity_radius must be non-negative")
+    if config.tempered.seed_selection_strategy not in {
+        "density_diverse",
+        "standardized_farthest",
+    }:
+        raise ValueError("unknown tempered seed_selection_strategy")
+    if not 0.0 <= config.tempered.seed_quality_quantile < 1.0:
+        raise ValueError("seed_quality_quantile must be in [0, 1)")
+    if (
+        config.tempered.local_covariance_neighbours is not None
+        and config.tempered.local_covariance_neighbours < 2
+    ):
+        raise ValueError("local_covariance_neighbours must be at least two")
+    if not 0.0 <= config.tempered.local_covariance_shrinkage <= 1.0:
+        raise ValueError("local_covariance_shrinkage must be in [0, 1]")
     if config.merge_warmup_steps < 0:
         raise ValueError("merge_warmup_steps must be non-negative")
     if config.merge_interval < 1:
@@ -568,12 +591,38 @@ def tempered_initialization(
 
     smc_particles = cast(Array, state.particles)
     logdensities = jax.vmap(logdensity_fn)(smc_particles)
-    seed_indices = _density_diverse_seed_indices(
-        smc_particles,
-        logdensities,
-        n_seed,
-        config.seed_diversity_radius,
-    )
+    particle_array = np.asarray(smc_particles)
+    logdensity_array = np.asarray(logdensities)
+    if config.seed_selection_strategy == "standardized_farthest":
+        finite = np.isfinite(logdensity_array)
+        quality_cut = np.quantile(
+            logdensity_array[finite], config.seed_quality_quantile
+        )
+        candidate_indices = np.flatnonzero(finite & (logdensity_array >= quality_cut))
+        if len(candidate_indices) < n_seed:
+            raise RuntimeError("not enough tempered particles above the quality cut")
+        candidates = particle_array[candidate_indices]
+        scale = np.maximum(np.std(candidates, axis=0), 1e-6)
+        standardized = candidates / scale[None, :]
+        first = int(np.argmax(logdensity_array[candidate_indices]))
+        chosen = [first]
+        minimum_distance = np.sum((standardized - standardized[first]) ** 2, axis=1)
+        minimum_distance[first] = -np.inf
+        for _ in range(1, n_seed):
+            next_index = int(np.argmax(minimum_distance))
+            chosen.append(next_index)
+            distance = np.sum((standardized - standardized[next_index]) ** 2, axis=1)
+            minimum_distance = np.minimum(minimum_distance, distance)
+            minimum_distance[chosen] = -np.inf
+        seed_indices = jnp.asarray(candidate_indices[np.asarray(chosen)])
+    else:
+        seed_indices = _density_diverse_seed_indices(
+            smc_particles,
+            logdensities,
+            n_seed,
+            config.seed_diversity_radius,
+        )
+        scale = np.maximum(np.std(particle_array, axis=0), 1e-6)
     seed_points = smc_particles[seed_indices]
     seed_logdensities = logdensities[seed_indices]
 
@@ -581,7 +630,23 @@ def tempered_initialization(
     global_cov = centered.T @ centered / config.num_particles
     global_cov = global_cov + 1e-6 * jnp.eye(ndim)
     global_mean = jnp.sum(state.weights[:, None] * smc_particles, axis=0)
-    seed_covariances = jnp.broadcast_to(global_cov, (n_seed, ndim, ndim))
+    local_k = config.local_covariance_neighbours
+    if local_k is None:
+        local_k = min(
+            max(2 * ndim + 1, config.num_particles // n_seed * 4), config.num_particles
+        )
+    local_k = min(local_k, config.num_particles)
+    shrinkage = config.local_covariance_shrinkage
+    local_covariances = []
+    for point in np.asarray(seed_points):
+        distance = np.sum(((particle_array - point) / scale[None, :]) ** 2, axis=1)
+        neighbours = particle_array[np.argpartition(distance, local_k - 1)[:local_k]]
+        covariance = np.cov(neighbours, rowvar=False, ddof=0)
+        diagonal = np.diag(np.diag(covariance))
+        local_covariances.append(
+            (1.0 - shrinkage) * covariance + shrinkage * diagonal + np.eye(ndim) * 1e-6
+        )
+    seed_covariances = jnp.asarray(np.stack(local_covariances))
     # Each adaptive step evaluates the likelihood for ESS adaptation, SMC
     # reweighting, HMC initialization, and every leapfrog integration step.
     # The final term evaluates the returned particles for ParisMC seeding.
@@ -1011,12 +1076,9 @@ def build_workflow(
                 continue
             if progress_fn is not None:
                 progress_fn("ParisMC", iterations, config.max_iterations)
-            in_low_ess_window = (
-                iterations >= config.low_ess_handoff_start
-                and (
-                    config.low_ess_handoff_end is None
-                    or iterations <= config.low_ess_handoff_end
-                )
+            in_low_ess_window = iterations >= config.low_ess_handoff_start and (
+                config.low_ess_handoff_end is None
+                or iterations <= config.low_ess_handoff_end
             )
             if (
                 config.low_ess_handoff_enabled
@@ -1051,6 +1113,7 @@ def build_workflow(
         if progress_fn is not None:
             progress_fn("TRD finalizer", 0, 1)
         parismc_evals = prior_parismc_evaluations + int(state.total_evals)
+        exploration_evals = tempered_result.target_evaluations + parismc_evals
         finalizer_result = relaxed_defensive_is(
             key_finalizer,
             logdensity_fn,
@@ -1058,7 +1121,7 @@ def build_workflow(
             config.finalizer,
             tempered_result.global_mean,
             tempered_result.global_covariance,
-            parismc_evaluations_override=parismc_evals,
+            parismc_evaluations_override=exploration_evals,
         )
         if progress_fn is not None:
             progress_fn("TRD finalizer", 1, 1)

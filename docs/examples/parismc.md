@@ -783,11 +783,14 @@ pd.Series({
 ```
 
 The original configuration comes from the public dimension-scaled helper. The
-TRD configuration reproduces the Complex-20D benchmark policy: 512 tempered
-particles locate the modes, and a configurable persistent-low-ESS rule hands
+TRD configuration reproduces the Complex-20D benchmark policy: 2,560 tempered
+particles locate the modes, standardized farthest-point selection retains
+coverage, and 100-neighbour local full covariances initialize the ParisMC
+processes. A configurable persistent-low-ESS rule then hands
 the raw ParisMC state to the relaxed defensive finalizer. In the recorded run
 this rule fired at iteration 340; that observed iteration is not hard-coded.
-This older high-dimensional path did not use bounded reseeding.
+The benchmark enabled bounded reseeding, although the low-ESS finalizer handoff
+occurred first in the recorded Complex-20D run.
 
 For this target, keep the dimension-scaled original configuration intact. This
 makes the comparison show the public original workflow rather than a
@@ -823,19 +826,23 @@ complex20_trd_config = blackjax.parismc.TRDConfig(
     low_ess_handoff_max_fraction=0.01,
     low_ess_handoff_patience=5,
     low_ess_handoff_check_interval=10,
-    reseed_enabled=False,
+    reseed_enabled=True,
     reseed_live_threshold=8,
     reseed_stability_iterations=100,
     reseed_num_new_seeds=100,
     reseed_sigma=5.0,
     tempered=blackjax.parismc.TRDTemperedConfig(
-        num_particles=512,
+        num_particles=2_560,  # 128 * dimension
         num_mcmc_steps=2,
         num_integration_steps=8,
         max_tempering_steps=60,
         target_ess=0.8,
         step_size=0.03,
         seed_diversity_radius=0.15,
+        seed_selection_strategy="standardized_farthest",
+        seed_quality_quantile=0.10,
+        local_covariance_neighbours=100,
+        local_covariance_shrinkage=0.20,
     ),
     finalizer=blackjax.parismc.TRDFinalizerConfig(
         num_importance_samples=None,
@@ -869,7 +876,7 @@ cache files.
 ```{code-cell}
 RUN_COMPLEX20 = True
 COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v1.npz")
-COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v3.npz")
+COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v4.npz")
 
 if RUN_COMPLEX20:
     complex20_progress_bars = {}
