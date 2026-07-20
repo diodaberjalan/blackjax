@@ -160,6 +160,12 @@ class ParisMCWorkflowConfig:
     requested number of ParisMC iterations. Default seeds each form a separate
     cluster, so this acts as a merge delay. ``merge_interval`` controls merge
     frequency; one checks every iteration, while larger values reduce cost.
+
+    The optional persistent-low-ESS handoff is target-agnostic. Between
+    ``low_ess_handoff_start`` and ``low_ess_handoff_end``, it measures the ESS
+    fraction at the configured interval and enters the finalizer after the
+    requested number of consecutive low-ESS checks. ``None`` leaves the end of
+    the checking window open.
     """
 
     n_seed: int = 100
@@ -176,6 +182,12 @@ class ParisMCWorkflowConfig:
     convergence_threshold: float = 0.01
     convergence_warmup: int = 200
     convergence_patience: int = 8
+    low_ess_handoff_enabled: bool = False
+    low_ess_handoff_start: int = 300
+    low_ess_handoff_end: int | None = 500
+    low_ess_handoff_max_fraction: float = 0.01
+    low_ess_handoff_patience: int = 5
+    low_ess_handoff_check_interval: int = 10
     reseed_enabled: bool = True
     reseed_live_threshold: int = 8
     reseed_stability_iterations: int = 100
@@ -206,6 +218,8 @@ class ParisMCWorkflowInfo(NamedTuple):
     finalizer_target_evaluations: Array
     reseed_count: Array
     reseed_iteration: Array
+    low_ess_handoff_triggered: Array
+    low_ess_handoff_iteration: Array
 
 
 class ParisMCWorkflowResult(NamedTuple):
@@ -360,6 +374,19 @@ def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
         raise ValueError("reseed_num_new_seeds must be positive")
     if config.reseed_sigma <= 0.0:
         raise ValueError("reseed_sigma must be positive")
+    if config.low_ess_handoff_start < 1:
+        raise ValueError("low_ess_handoff_start must be positive")
+    if (
+        config.low_ess_handoff_end is not None
+        and config.low_ess_handoff_end < config.low_ess_handoff_start
+    ):
+        raise ValueError("low_ess_handoff_end must not precede its start")
+    if not 0.0 < config.low_ess_handoff_max_fraction <= 1.0:
+        raise ValueError("low_ess_handoff_max_fraction must be in (0, 1]")
+    if config.low_ess_handoff_patience < 1:
+        raise ValueError("low_ess_handoff_patience must be positive")
+    if config.low_ess_handoff_check_interval < 1:
+        raise ValueError("low_ess_handoff_check_interval must be positive")
     if not 0.0 < config.evidence_fraction <= 1.0:
         raise ValueError("evidence_fraction must be in (0, 1]")
     beta = config.finalizer.uniform_proposal_weight
@@ -947,6 +974,8 @@ def build_workflow(
         low_alive_count = 0
         reseed_count = 0
         reseed_iteration = -1
+        low_ess_count = 0
+        low_ess_handoff_iteration = -1
         prior_parismc_evaluations = 0
         for iterations in range(1, config.max_iterations + 1):
             key_loop, key_step = jax.random.split(key_loop)
@@ -982,6 +1011,32 @@ def build_workflow(
                 continue
             if progress_fn is not None:
                 progress_fn("ParisMC", iterations, config.max_iterations)
+            in_low_ess_window = (
+                iterations >= config.low_ess_handoff_start
+                and (
+                    config.low_ess_handoff_end is None
+                    or iterations <= config.low_ess_handoff_end
+                )
+            )
+            if (
+                config.low_ess_handoff_enabled
+                and in_low_ess_window
+                and iterations % config.low_ess_handoff_check_interval == 0
+            ):
+                _, raw_weights = parismc.weighted_samples(state)
+                valid_count = int(jnp.sum(raw_weights > 0.0))
+                raw_ess = float(
+                    1.0 / jnp.maximum(jnp.sum(raw_weights * raw_weights), 1e-300)
+                )
+                ess_fraction = raw_ess / max(valid_count, 1)
+                low_ess_count = (
+                    low_ess_count + 1
+                    if ess_fraction <= config.low_ess_handoff_max_fraction
+                    else 0
+                )
+                if low_ess_count >= config.low_ess_handoff_patience:
+                    low_ess_handoff_iteration = iterations
+                    break
             if iterations >= config.convergence_warmup:
                 stable_count = (
                     stable_count + 1
@@ -1026,6 +1081,8 @@ def build_workflow(
             jnp.asarray(finalizer_result.target_evaluations),
             jnp.asarray(reseed_count),
             jnp.asarray(reseed_iteration),
+            jnp.asarray(low_ess_handoff_iteration >= 0),
+            jnp.asarray(low_ess_handoff_iteration),
         )
         return ParisMCWorkflowResult(
             finalizer_result.samples,

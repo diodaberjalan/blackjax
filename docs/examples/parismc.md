@@ -783,8 +783,11 @@ pd.Series({
 ```
 
 The original configuration comes from the public dimension-scaled helper. The
-TRD configuration is explicit and uses tempered seed diversity to retain all
-four separated regions.
+TRD configuration reproduces the Complex-20D benchmark policy: 512 tempered
+particles locate the modes, and a configurable persistent-low-ESS rule hands
+the raw ParisMC state to the relaxed defensive finalizer. In the recorded run
+this rule fired at iteration 340; that observed iteration is not hard-coded.
+This older high-dimensional path did not use bounded reseeding.
 
 For this target, keep the dimension-scaled original configuration intact. This
 makes the comparison show the public original workflow rather than a
@@ -814,13 +817,19 @@ complex20_trd_config = blackjax.parismc.TRDConfig(
     convergence_threshold=0.01,
     convergence_warmup=200,
     convergence_patience=8,
-    reseed_enabled=True,
+    low_ess_handoff_enabled=True,
+    low_ess_handoff_start=300,
+    low_ess_handoff_end=500,
+    low_ess_handoff_max_fraction=0.01,
+    low_ess_handoff_patience=5,
+    low_ess_handoff_check_interval=10,
+    reseed_enabled=False,
     reseed_live_threshold=8,
     reseed_stability_iterations=100,
     reseed_num_new_seeds=100,
     reseed_sigma=5.0,
     tempered=blackjax.parismc.TRDTemperedConfig(
-        num_particles=2_560,  # 128 * dimension
+        num_particles=512,
         num_mcmc_steps=2,
         num_integration_steps=8,
         max_tempering_steps=60,
@@ -860,7 +869,7 @@ cache files.
 ```{code-cell}
 RUN_COMPLEX20 = True
 COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v1.npz")
-COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_v1.npz")
+COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v3.npz")
 
 if RUN_COMPLEX20:
     complex20_progress_bars = {}

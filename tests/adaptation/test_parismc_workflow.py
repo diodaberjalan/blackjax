@@ -101,6 +101,10 @@ class TestParisMCWorkflow(BlackJAXTest):
             ("merge_warmup_steps", -1, "must be non-negative"),
             ("merge_interval", 0, "must be positive"),
             ("evidence_fraction", 0.0, "must be in"),
+            ("low_ess_handoff_start", 0, "must be positive"),
+            ("low_ess_handoff_max_fraction", 0.0, "must be in"),
+            ("low_ess_handoff_patience", 0, "must be positive"),
+            ("low_ess_handoff_check_interval", 0, "must be positive"),
         ):
             values = asdict(config)
             values["tempered"] = config.tempered
@@ -218,6 +222,27 @@ class TestParisMCWorkflow(BlackJAXTest):
         )
 
         self.assertGreater(int(result.info.parismc_iterations), 0)
+
+    def test_persistent_low_ess_handoff_is_configurable(self):
+        config = replace(
+            _small_config(),
+            max_iterations=3,
+            convergence_warmup=4,
+            reseed_enabled=False,
+            low_ess_handoff_enabled=True,
+            low_ess_handoff_start=1,
+            low_ess_handoff_end=None,
+            low_ess_handoff_max_fraction=1.0,
+            low_ess_handoff_patience=1,
+            low_ess_handoff_check_interval=1,
+        )
+        result = blackjax.parismc.trd(_logdensity, 2, config=config).run(
+            self.next_key(), jnp.full((2,), 0.5)
+        )
+
+        self.assertTrue(bool(result.info.low_ess_handoff_triggered))
+        self.assertEqual(int(result.info.low_ess_handoff_iteration), 1)
+        self.assertEqual(int(result.info.parismc_iterations), 1)
 
     def test_bounded_reseed_keeps_survivors_and_adds_100_seeds(self):
         config = replace(
