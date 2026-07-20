@@ -1213,12 +1213,11 @@ def build_workflow(
 
     Returns
     -------
-    An adaptation algorithm with
-    ``run(rng_key, position, progress_fn=None, diagnostics=True,
-    progress_interval=None)``. When diagnostics are enabled, ``progress_fn``
-    receives every update. With diagnostics disabled, a positive
-    ``progress_interval`` enables sparse progress updates without collecting
-    diagnostic fields.
+    An adaptation algorithm whose ``run`` method accepts ``rng_key``,
+    ``position``, ``progress_fn``, ``diagnostics``, and ``progress_interval``.
+    When diagnostics are enabled, ``progress_fn`` receives every update. With
+    diagnostics disabled, a positive ``progress_interval`` enables sparse
+    progress updates without collecting diagnostic fields.
     """
     _validate_config(ndim, config)
 
@@ -1301,7 +1300,7 @@ def build_workflow(
                     low_alive_count + 1
                     if alive_count < config.reseed_live_threshold
                     else 0
-            )
+                )
             if (
                 diagnostics
                 and config.reseed_enabled
@@ -1442,13 +1441,13 @@ def as_top_level_api(
 
     Returns
     -------
-    An adaptation algorithm with
-    ``run(rng_key, position, progress_fn=None, diagnostics=True,
-    progress_interval=None)``. Setting ``diagnostics=False`` disables trace
-    collection, convergence checks, low-ESS handoff, and reseeding during the
-    ParisMC stage. ParisMC then runs to ``config.max_iterations`` without
-    per-iteration device-to-host diagnostic transfers. Supply a positive
-    ``progress_interval`` with ``progress_fn`` for sparse, iteration-only
-    heartbeat updates without restoring diagnostic transfers.
+    An adaptation algorithm whose ``run`` method accepts ``rng_key``,
+    ``position``, ``progress_fn``, ``diagnostics``, and ``progress_interval``.
+    Setting ``diagnostics=False`` disables trace collection, convergence
+    checks, low-ESS handoff, and reseeding during the ParisMC stage. ParisMC
+    then runs to ``config.max_iterations`` without per-iteration device-to-host
+    diagnostic transfers. Supply a positive ``progress_interval`` with
+    ``progress_fn`` for sparse, iteration-only heartbeat updates without
+    restoring diagnostic transfers.
     """
     return build_workflow(logdensity_fn, ndim, config or default_config(ndim))
