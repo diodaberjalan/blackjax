@@ -1,17 +1,12 @@
-# ParisMC tutorial materials
+# ParisMC example targets and data
 
-This directory contains the public data and targets supporting
-`docs/examples/parismc.md`:
+`docs/examples/parismc.md` uses:
 
-- `targets.py` defines the analytic targets used for validation;
+- `targets.py` for analytic target definitions;
 - `examples/data/original_evalmatched_trd_summary.csv` contains the compact
-  recorded comparison displayed by the tutorial; and
-- the MyST tutorial demonstrates original ParisMC, evaluation matching, and
-  the TRD API.
+  recorded original, evaluation-matched, and TRD results.
 
-Large development runs, generated figures, and research benchmark runners are
-not versioned. Application code should construct the algorithms through the
-public API:
+Construct ParisMC and TRD through the public API:
 
 ```python
 raw_config = blackjax.parismc.original_recommended_config(ndim)

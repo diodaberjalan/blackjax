@@ -1057,7 +1057,7 @@ point is not sufficient: posterior draws should extend along the full ridge.
 
 Here the first cached original run also stopped at iteration 209 and missed the
 reference evidence by 1.30 nats. With the same original algorithm, running the
-validated 3,100-iteration cap gives `log Z = -27.27938` versus the analytic
+3,100-iteration cap gives `log Z = -27.27938` versus the analytic
 `-27.27626` at 111,391 target evaluations. The cell therefore uses that cap
 instead of treating unchanged intermediate `dlogZ` values as convergence.
 

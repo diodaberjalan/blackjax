@@ -94,12 +94,11 @@ def mode_config(mode: str) -> ParisMCModeConfig:
 def original_corrected_config(
     ndim: int, *, n_seed: int = 5, init_cov_scale: float = 0.1
 ) -> dict[str, object]:
-    """Return the original README configuration with correctness fixes.
+    """Return a top-density, single-merge ParisMC configuration.
 
-    The returned mapping selects the original top-density initialization,
-    weight-based ``single`` merging, and latter-50% evidence window. BlackJAX's
-    valid boundary rejection is retained instead of reproducing the upstream
-    acceptance of out-of-bounds proposals.
+    The returned mapping selects top-density initialization, weight-based
+    ``single`` merging, a latter-50% evidence window, and unit-cube boundary
+    rejection.
     """
     if ndim < 1:
         raise ValueError("ndim must be positive")
@@ -127,13 +126,13 @@ def original_recommended_config(
     mode_fraction: float | None = None,
     init_cov_scale: float | None = None,
 ) -> dict[str, object]:
-    """Return problem-scaled controls recommended by the original project.
+    """Return problem-scaled ParisMC controls.
 
-    The original user guide recommends ten seeds per expected mode, an LHS
-    budget of at least ``50 / mode_fraction`` when a fractional mode volume is
-    known, and diagonal covariance in the ``0.05**2`` to ``0.1**2`` range when
-    neither inverse-Fisher nor mode-scale information is available. Dimension
-    tiers select the guide's documented ``1e3`` to ``1e5`` LHS range.
+    The configuration uses ten seeds per expected mode and an LHS budget of at
+    least ``50 / mode_fraction`` when a fractional mode volume is known.
+    Dimension tiers select LHS sizes from ``1e3`` to ``1e5``. When no proposal
+    scale is supplied, the initial diagonal covariance is selected from the
+    target dimension.
 
     ``init_cov_scale`` is a covariance, not a standard deviation.
     """
@@ -1444,11 +1443,9 @@ def init(
         last_logZ_all=-jnp.inf,
         last_max_ld=-jnp.inf,
         max_ld_stable_count=0,
-        # When merge_dist is explicitly provided, use it directly (original-parismc
-        # compatibility: upstream hardcodes merge_dist=4).  Otherwise derive from
-        # merge_confidence: higher confidence → larger merge radius (more merging,
-        # fewer alive processes, fewer evals).  This matches original parismc's
-        # aggressive merge_dist=4 hardcode where high-mc configs collapse to ~1 alive.
+        # Use an explicit merge distance when supplied. Otherwise derive it from
+        # merge confidence: higher confidence gives a larger merge radius, fewer
+        # surviving processes, and fewer evaluations.
         merge_dist=(
             _find_sigma_level(ndim, merge_confidence)
             if merge_dist is None

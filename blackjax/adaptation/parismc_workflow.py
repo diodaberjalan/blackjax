@@ -11,12 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Finite-run tempered initialization and relaxed defensive-IS for ParisMC.
-
-This module is an optional, finite-run workflow around the ParisMC transition
-kernel.  It deliberately contains no benchmark, plotting, persistence, or
-reference-distribution code.
-"""
+"""Tempered initialization and relaxed defensive-IS for ParisMC."""
 
 from __future__ import annotations
 
@@ -86,9 +81,8 @@ class TemperedInitializationConfig:
         pass. Remaining slots are then filled in density order.
     seed_selection_strategy
         ``"density_diverse"`` uses the radius-based selection above.
-        ``"standardized_farthest"`` reproduces the high-dimensional benchmark:
-        discard the lowest-density tail, then select farthest points in
-        posterior-standardized coordinates.
+        ``"standardized_farthest"`` discards the lowest-density tail, then
+        selects farthest points in posterior-standardized coordinates.
     """
 
     num_particles: int = 512
@@ -132,7 +126,8 @@ class RelaxedDefensiveISConfig:
     stratified_component_sampling
         Allocate importance draws stratified by mixture-component mass.
     systematic_resampling
-        Use low-variance systematic rather than multinomial resampling.
+        Use low-variance systematic resampling. ``False`` selects multinomial
+        resampling.
     use_component_local_mcmc
         Relax each chain with its selected component covariance instead of one
         global posterior covariance.
@@ -341,7 +336,7 @@ def trd_budget(
 
 
 def trd_config(ndim: int) -> ParisMCWorkflowConfig:
-    """Return the validated tempered relaxed-defIS configuration.
+    """Return the standard dimension-scaled TRD configuration.
 
     Parameters
     ----------
@@ -1091,7 +1086,7 @@ def relaxed_defensive_is(
         return log_pi - log_q, point_in_cube
 
     # Combine independently evaluated posterior groups in direct proportion to
-    # measured ESS, matching the completed 18-target benchmark.
+    # measured ESS.
     mcmc_weights = jnp.full((n_chains,), 1.0 / n_chains)
     mcmc_ess = jnp.asarray(n_chains, dtype=importance_ess.dtype)
     if config.adaptive_full_covariance_is:
@@ -1406,10 +1401,9 @@ def as_top_level_api(
 ) -> AdaptationAlgorithm:
     """Configure tempered relaxed-defIS ParisMC for a unit-cube target.
 
-    The returned object owns a finite ``run(rng_key, position)`` operation
-    because this workflow contains initialization, adaptation, evidence, and
-    posterior finalization phases rather than one homogeneous Markov
-    transition.
+    The returned object provides a finite ``run(rng_key, position)`` operation
+    covering initialization, adaptation, evidence estimation, and posterior
+    finalization.
 
     Parameters
     ----------

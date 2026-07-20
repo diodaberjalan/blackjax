@@ -31,10 +31,10 @@ for _ in range(config["max_iterations"]):
 samples, weights = blackjax.parismc.weighted_samples(state)
 ```
 
-`original_corrected_config` reproduces the upstream quick-start controls while
-retaining BlackJAX's valid rejection of proposals outside the unit cube. For a
-new target, `original_recommended_config` applies the upstream dimension and
-expected-mode guidance:
+`original_corrected_config` uses top-density initialization, `single` merging,
+and a latter-50% evidence window. Proposals outside the unit cube are rejected.
+For a new target, `original_recommended_config` scales seed count, initialization
+size, and iteration limits with dimension and expected mode count:
 
 ```python
 config = blackjax.parismc.original_recommended_config(
@@ -43,9 +43,9 @@ config = blackjax.parismc.original_recommended_config(
 )
 ```
 
-The implementation follows PARIS, Parallel Adaptive Reweighting Importance
-Sampling {cite:p}`liu2026paris`, and the public
-[reference implementation](https://github.com/mx-Liu123/parismc).
+PARIS is Parallel Adaptive Reweighting Importance Sampling
+{cite:p}`liu2026paris`. [Source code](https://github.com/mx-Liu123/parismc) is
+available with the method reference.
 
 ## TRD extension
 
@@ -86,8 +86,7 @@ initialization, adaptation, and finalization schedule. Raw ParisMC remains a
 
 ## Configuration
 
-`trd_config(ndim)` is the public standard configuration validated on the
-completed 18-target benchmark. It uses:
+`trd_config(ndim)` returns the standard dimension-scaled configuration:
 
 - `128 * ndim` tempered particles;
 - standardized farthest-point seed selection after a 10% density-tail cut;
