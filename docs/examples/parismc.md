@@ -742,6 +742,21 @@ if original_10d_result is not None and trd_10d_result is not None:
         },
         "10D mixture comparison: first four dimensions",
     );
+
+    tradeoff = pd.DataFrame([
+        result_summary("Original ParisMC", original_10d_result),
+        result_summary("TRD-ParisMC", trd_10d_result),
+    ])
+    plt.figure(figsize=(6, 4))
+    for _, row in tradeoff.iterrows():
+        plt.scatter(row["target evaluations"], abs(row["log Z error"]), s=70)
+        plt.annotate(row["method"], (row["target evaluations"], abs(row["log Z error"])), xytext=(5, 5), textcoords="offset points")
+    plt.yscale("log")
+    plt.xlabel("target evaluations")
+    plt.ylabel("absolute log Z error")
+    plt.title("10D mixture: cost versus evidence accuracy")
+    plt.grid(alpha=0.2)
+    plt.show()
 ```
 
 ## 5. Run a correlated Gaussian in 20 dimensions
@@ -984,6 +999,19 @@ for label, result in {
     })
 display(pd.DataFrame(corr20_rows).set_index("method"))
 
+corr20_tradeoff = pd.DataFrame(corr20_rows)
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+for _, row in corr20_tradeoff.iterrows():
+    axes[0].scatter(row["target evaluations"], row["absolute log Z error"], s=70, label=row["method"])
+    axes[1].scatter(row["target evaluations"], row["correlation RMSE"], s=70, label=row["method"])
+axes[0].set(xlabel="target evaluations", ylabel="absolute log Z error", yscale="log", title="Evidence accuracy")
+axes[1].set(xlabel="target evaluations", ylabel="correlation RMSE", title="Joint-geometry accuracy")
+for axis in axes:
+    axis.grid(alpha=0.2)
+    axis.legend()
+fig.suptitle("Correlated Gaussian 20D: cost versus accuracy")
+fig.tight_layout()
+
 comparison_corner_plot(
     {
         "Original ParisMC": corr20_original_result,
@@ -1216,6 +1244,19 @@ for label, result in {
         "ridge anchors above 0.5% mass": covered,
     })
 display(pd.DataFrame(chirp_rows).set_index("method"))
+
+chirp_tradeoff = pd.DataFrame(chirp_rows)
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+for _, row in chirp_tradeoff.iterrows():
+    axes[0].scatter(row["target evaluations"], row["absolute log Z error"], s=70, label=row["method"])
+    axes[1].scatter(row["target evaluations"], row["ridge anchors above 0.5% mass"], s=70, label=row["method"])
+axes[0].set(xlabel="target evaluations", ylabel="absolute log Z error", yscale="log", title="Evidence accuracy")
+axes[1].set(xlabel="target evaluations", ylabel="ridge anchors above 0.5% mass", title="Ridge coverage")
+for axis in axes:
+    axis.grid(alpha=0.2)
+    axis.legend()
+fig.suptitle("Chirp-mass ridge 8D: cost versus accuracy")
+fig.tight_layout()
 
 reference_physical = chirp_physical(chirp_reference_result.samples)
 fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
