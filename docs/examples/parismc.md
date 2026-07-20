@@ -23,6 +23,15 @@ The 2D example has an exact reference. The 10D mixture, Complex 20D target,
 and 8D chirp ridge compare original ParisMC with TRD. The longer examples can
 take hours on CPU; their progress bars report each active stage.
 
+Configuration cells use three labels:
+
+- `USER-ADJUSTABLE SETTINGS`: routine controls that may be changed;
+- `REPLACE WITH YOUR MODEL`: target-specific definitions; and
+- `Benchmark ... keep unchanged`: fixed values used to reproduce a comparison.
+
+`USER RUN CONTROL` selects a fresh run or cache reuse and does not change the
+sampling algorithm.
+
 ## Original ParisMC reference
 
 This implementation follows the public [PARIS Monte Carlo repository](https://github.com/mx-Liu123/parismc) and its [Python package](https://pypi.org/project/parismc/). PARIS stands for **Parallel Adaptive Reweighting Importance Sampling**. If you use the original method, cite:
@@ -63,10 +72,21 @@ A separated two-dimensional mixture makes the algorithm's job visible: it must d
 
 ```{code-cell}
 NDIM = 2
+
+# -------- USER-ADJUSTABLE ORIGINAL PARISMC SETTINGS --------
+num_seeds_2d = 20          # Increase if separated regions are missed.
+initial_covariance_2d = 0.01**2  # Increase if local proposals move too slowly.
+lhs_points_2d = 20_000     # Increase if initialization misses a mode.
+max_iterations_2d = 2_000 # Reduce to cap the sequential runtime.
+# -----------------------------------------------------------
+
 original_config = blackjax.parismc.original_corrected_config(
-    NDIM, n_seed=20, init_cov_scale=0.01**2
+    NDIM, n_seed=num_seeds_2d, init_cov_scale=initial_covariance_2d
 )
-original_config.update(lhs_num=20_000, max_iterations=2_000)
+original_config.update(
+    lhs_num=lhs_points_2d,
+    max_iterations=max_iterations_2d,
+)
 pd.Series(original_config, name='effective value').to_frame()
 ```
 
@@ -175,6 +195,7 @@ For your own problem, provide a scalar JAX-compatible log density on `[0, 1]^d`.
 For a larger problem, `original_recommended_config` applies the dimension and expected-mode guidance from the original project. It returns an ordinary dictionary, making the effective configuration easy to inspect, serialize, and override before constructing the algorithm.
 
 ```{code-cell}
+# ---------------- REPLACE WITH YOUR MODEL ----------------
 ndim = 5
 mean = jnp.full(ndim, 0.5)
 scale = jnp.linspace(0.03, 0.12, ndim)
@@ -183,9 +204,13 @@ def logdensity(x):
     inside = jnp.all((x >= 0) & (x <= 1))
     log_likelihood = -0.5 * jnp.sum(((x - mean) / scale) ** 2)
     return jnp.where(inside, log_likelihood, -jnp.inf)
+# ---------------------------------------------------------
 
+# -------- USER-ADJUSTABLE ORIGINAL PARISMC SETTING --------
+expected_num_modes = 1  # Approximate number of separated regions, if known.
+# -----------------------------------------------------------
 config = blackjax.parismc.original_recommended_config(
-    ndim, expected_num_modes=1
+    ndim, expected_num_modes=expected_num_modes
 )
 paris = blackjax.parismc(logdensity, **config)
 state = paris.init(mean, jax.random.key(1))
@@ -470,14 +495,22 @@ and `single` merge behavior. The effective values are shown below. Increasing
 `max_iterations` is only a safety cap because the run checks convergence.
 
 ```{code-cell}
+# -------- USER-ADJUSTABLE ORIGINAL PARISMC SETTINGS --------
+original_10d_num_seeds = 100            # Increase if modes are missed.
+original_10d_max_iterations = 11_148    # Reduce to cap sequential runtime.
+original_10d_parallel_proposals = 100  # More work per sequential iteration.
+original_10d_lhs_points = 100_000      # Increase if initialization misses modes.
+original_10d_initial_covariance = (component_sigma / 1.4) ** 2  # Initial proposal scale.
+# -----------------------------------------------------------
+
 original_10d_config = {
-    "n_seed": 100,
-    "max_iterations": 11_148,
-    "gamma": 100,
+    "n_seed": original_10d_num_seeds,
+    "max_iterations": original_10d_max_iterations,
+    "gamma": original_10d_parallel_proposals,
     "alpha": 1_000,
     "trail_size": 1_000,
-    "lhs_num": 100_000,
-    "init_cov_scale": (component_sigma / 1.4) ** 2,
+    "lhs_num": original_10d_lhs_points,
+    "init_cov_scale": original_10d_initial_covariance,
     "seed_selection": "top_density",
     "merge_strategy": "single",
     "evidence_fraction": 0.5,
@@ -485,6 +518,7 @@ original_10d_config = {
     "use_beta": True,
     "integral_num": 100_000,
 }
+# Benchmark convergence rule; keep unchanged when reproducing this comparison.
 original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
 
 pd.Series({
@@ -504,7 +538,9 @@ the run stops after eight consecutive `dlogZ <= 0.01` checks following the
 200-iteration warmup. The fresh result is cached only after completion.
 
 ```{code-cell}
+# ---------------- USER RUN CONTROL ----------------
 RUN_ORIGINAL_10D = True  # Set False only when intentionally reusing the cache.
+# --------------------------------------------------
 ORIGINAL_CACHE = Path("parismc_original_latest_benchmark_v2_10d.npz")
 original_10d_result = None
 
@@ -603,7 +639,9 @@ pd.Series({
 Execute this cell to run the complete TRD workflow: tempered initialization, ParisMC exploration, defensive importance sampling, and MCMC relaxation. It writes a separate cache after completion, so the original and TRD results remain independent.
 
 ```{code-cell}
+# ---------------- USER RUN CONTROL ----------------
 RUN_TRD_10D = True  # Set False only when intentionally reusing the cache.
+# --------------------------------------------------
 TRD_CACHE = Path("parismc_trd_standard18_v11_10d.npz")
 trd_10d_result = None
 
@@ -767,11 +805,16 @@ configuration without target-specific evaluation matching. Convergence is
 checked only when ParisMC has produced a fresh evidence update.
 
 ```{code-cell}
+# -------- USER-ADJUSTABLE ORIGINAL PARISMC SETTINGS --------
+complex20_expected_modes = 4          # Approximate separated regions.
+complex20_initial_covariance = 0.0064 # Initial local proposal scale.
+# -----------------------------------------------------------
 complex20_original_config = blackjax.parismc.original_recommended_config(
     complex20_target.ndim,
-    expected_num_modes=4,
-    init_cov_scale=0.0064,
+    expected_num_modes=complex20_expected_modes,
+    init_cov_scale=complex20_initial_covariance,
 )
+# Benchmark convergence rule; keep unchanged for this comparison.
 complex20_original_stop = {"threshold": 0.01, "warmup": 1_000, "patience": 8}
 
 complex20_trd_config = blackjax.parismc.trd_config(complex20_target.ndim)
@@ -790,7 +833,9 @@ Run both workflows. These are independent live calculations and use separate
 cache files.
 
 ```{code-cell}
+# ---------------- USER RUN CONTROL ----------------
 RUN_COMPLEX20 = True
+# --------------------------------------------------
 COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v1.npz")
 COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v6.npz")
 
@@ -983,12 +1028,15 @@ chirp_reference_result = SimpleNamespace(
     weights=np.full(len(chirp_reference_samples), 1.0 / len(chirp_reference_samples)),
 )
 
+# -------- USER-ADJUSTABLE ORIGINAL PARISMC SETTING --------
+chirp_initial_covariance = 0.0001  # Initial local proposal scale.
+# -----------------------------------------------------------
 chirp_original_config = blackjax.parismc.original_recommended_config(
     chirp_target.ndim,
     expected_num_modes=1,
-    init_cov_scale=0.0001,
+    init_cov_scale=chirp_initial_covariance,
 )
-# Target-specific original-ParisMC adjustment established by the benchmark:
+# Benchmark-fixed runtime and stopping rule for this comparison:
 chirp_original_config["max_iterations"] = 3_100
 chirp_original_stop = {"threshold": 0.01, "warmup": 200, "patience": 8}
 chirp_original_stop["warmup"] = max(
@@ -1001,7 +1049,9 @@ chirp_trd_config = blackjax.parismc.trd_config(chirp_target.ndim)
 ```
 
 ```{code-cell}
+# ---------------- USER RUN CONTROL ----------------
 RUN_CHIRP8 = True
+# --------------------------------------------------
 CHIRP_ORIGINAL_CACHE = Path("parismc_original_chirp8_iter3100_v3.npz")
 CHIRP_TRD_CACHE = Path("parismc_trd_chirp8_standard18_v2.npz")
 
