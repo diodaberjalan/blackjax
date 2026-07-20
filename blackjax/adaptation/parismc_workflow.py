@@ -143,6 +143,14 @@ class RelaxedDefensiveISConfig:
         Multiplier applied to each local Laplace covariance.
     local_covariance_jitter
         Diagonal regularization added to every local covariance.
+    importance_sample_fraction
+        Optional importance-draw fraction of the complete exploration cost.
+        ``None`` uses the generic strict sub-exploration budget allocator.
+    mcmc_chain_fraction
+        Optional posterior-chain fraction of the exploration cost, before the
+        ``max_mcmc_chains`` cap.
+    evaluation_batch_size
+        Maximum points evaluated together in defensive mixture operations.
     """
 
     num_importance_samples: int | None = None
@@ -159,6 +167,10 @@ class RelaxedDefensiveISConfig:
     component_weight_exponent: float = 1.0
     local_covariance_inflation: float = 1.0
     local_covariance_jitter: float = 1e-6
+    importance_sample_fraction: float | None = None
+    mcmc_chain_fraction: float | None = None
+    max_mcmc_chains: int = 2_000
+    evaluation_batch_size: int = 4_096
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +436,14 @@ def _validate_config(ndim: int, config: ParisMCWorkflowConfig) -> None:
         raise ValueError("local_covariance_inflation must be positive")
     if config.finalizer.local_covariance_jitter < 0.0:
         raise ValueError("local_covariance_jitter must be non-negative")
+    for field_name in ("importance_sample_fraction", "mcmc_chain_fraction"):
+        fraction = getattr(config.finalizer, field_name)
+        if fraction is not None and not 0.0 < fraction <= 1.0:
+            raise ValueError(f"{field_name} must be in (0, 1] or None")
+    if config.finalizer.max_mcmc_chains < 1:
+        raise ValueError("max_mcmc_chains must be positive")
+    if config.finalizer.evaluation_batch_size < 1:
+        raise ValueError("evaluation_batch_size must be positive")
     for field_name in ("num_importance_samples", "num_mcmc_chains"):
         value = getattr(config.finalizer, field_name)
         if value is not None and value < 1:
@@ -720,6 +740,24 @@ def _mixture_logpdf(
     )
 
 
+def _batched_mixture_logpdf(
+    points: Array,
+    means: Array,
+    covariances: Array,
+    weights: Array,
+    beta: float,
+    batch_size: int,
+) -> Array:
+    """Evaluate a defensive mixture without materializing all point-component pairs."""
+    chunks = [
+        _mixture_logpdf(
+            points[start : start + batch_size], means, covariances, weights, beta
+        )
+        for start in range(0, int(points.shape[0]), batch_size)
+    ]
+    return jnp.concatenate(chunks)
+
+
 def relaxed_defensive_is(
     rng_key: PRNGKey,
     logdensity_fn: LogDensity,
@@ -802,6 +840,10 @@ def relaxed_defensive_is(
     automatic_budget = (
         config.num_importance_samples is None and config.num_mcmc_chains is None
     )
+    fractional_budget = (
+        config.importance_sample_fraction is not None
+        or config.mcmc_chain_fraction is not None
+    )
     resolved_budget = (
         trd_budget(
             parismc_evaluations,
@@ -809,16 +851,22 @@ def relaxed_defensive_is(
             requested_mcmc_steps=config.num_mcmc_steps,
             overhead_evaluations=laplace_evaluations,
         )
-        if automatic_budget
+        if automatic_budget and not fractional_budget
         else None
     )
     n_is = config.num_importance_samples
     if n_is is None:
-        n_is = (
-            resolved_budget.num_importance_samples
-            if resolved_budget is not None
-            else max(1, math.ceil(0.50 * parismc_evaluations))
-        )
+        if config.importance_sample_fraction is not None:
+            n_is = max(
+                1,
+                math.ceil(config.importance_sample_fraction * parismc_evaluations),
+            )
+        else:
+            n_is = (
+                resolved_budget.num_importance_samples
+                if resolved_budget is not None
+                else max(1, math.ceil(0.50 * parismc_evaluations))
+            )
     beta = config.uniform_proposal_weight
     (
         key_kind,
@@ -844,16 +892,37 @@ def relaxed_defensive_is(
         )
     normals = jax.random.normal(key_gaussian, (n_is, means.shape[1]))
     cholesky = jnp.linalg.cholesky(covariances)
-    gaussian_points = means[component_ids] + jnp.einsum(
-        "nij,nj->ni", cholesky[component_ids], normals
+    gaussian_points = jnp.concatenate(
+        [
+            means[component_ids[start : start + config.evaluation_batch_size]]
+            + jnp.einsum(
+                "nij,nj->ni",
+                cholesky[component_ids[start : start + config.evaluation_batch_size]],
+                normals[start : start + config.evaluation_batch_size],
+            )
+            for start in range(0, n_is, config.evaluation_batch_size)
+        ]
     )
     uniform_points = jax.random.uniform(key_uniform, gaussian_points.shape)
     proposal_points = jnp.where(use_uniform[:, None], uniform_points, gaussian_points)
-    log_proposal = _mixture_logpdf(
-        proposal_points, means, covariances, component_weights, beta
+    log_proposal = _batched_mixture_logpdf(
+        proposal_points,
+        means,
+        covariances,
+        component_weights,
+        beta,
+        config.evaluation_batch_size,
     )
     in_cube = jnp.all((proposal_points >= 0.0) & (proposal_points <= 1.0), axis=1)
-    log_target = jnp.where(in_cube, jax.vmap(logdensity_fn)(proposal_points), -jnp.inf)
+    log_target = jnp.concatenate(
+        [
+            jax.vmap(logdensity_fn)(
+                proposal_points[start : start + config.evaluation_batch_size]
+            )
+            for start in range(0, n_is, config.evaluation_batch_size)
+        ]
+    )
+    log_target = jnp.where(in_cube, log_target, -jnp.inf)
     log_weights = log_target - log_proposal
     log_evidence = jax.scipy.special.logsumexp(log_weights) - jnp.log(n_is)
     normalized_weights = jax.nn.softmax(log_weights)
@@ -861,11 +930,17 @@ def relaxed_defensive_is(
 
     n_chains = config.num_mcmc_chains
     if n_chains is None:
-        n_chains = (
-            resolved_budget.num_mcmc_chains
-            if resolved_budget is not None
-            else max(1, math.ceil(0.05 * parismc_evaluations))
-        )
+        if config.mcmc_chain_fraction is not None:
+            n_chains = min(
+                config.max_mcmc_chains,
+                max(1, math.ceil(config.mcmc_chain_fraction * parismc_evaluations)),
+            )
+        else:
+            n_chains = (
+                resolved_budget.num_mcmc_chains
+                if resolved_budget is not None
+                else max(1, math.ceil(0.05 * parismc_evaluations))
+            )
     if config.systematic_resampling:
         resample_offset = jax.random.uniform(key_resample) / n_chains
         resample_quantiles = resample_offset + jnp.arange(n_chains) / n_chains
@@ -887,7 +962,11 @@ def relaxed_defensive_is(
     n_steps = (
         resolved_budget.num_mcmc_steps
         if resolved_budget is not None
-        else config.num_mcmc_steps
+        else (
+            trd_mcmc_steps(config.num_mcmc_steps, ndim)
+            if fractional_budget
+            else config.num_mcmc_steps
+        )
     )
     scale = config.random_walk_scale or min(2.38 / jnp.sqrt(ndim), 1.0)
     if config.use_component_local_mcmc:

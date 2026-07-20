@@ -229,6 +229,28 @@ class TestParisMCWorkflow(BlackJAXTest):
         )
         self.assertLess(budget.target_evaluations, exploration_evaluations)
 
+    def test_fractional_finalizer_budget_is_batched_and_bounded(self):
+        config = replace(
+            _small_config(),
+            finalizer=replace(
+                _small_config().finalizer,
+                num_importance_samples=None,
+                num_mcmc_chains=None,
+                importance_sample_fraction=0.10,
+                mcmc_chain_fraction=0.05,
+                max_mcmc_chains=5,
+                evaluation_batch_size=3,
+            ),
+        )
+        result = blackjax.parismc.trd(_logdensity, 2, config=config).run(
+            self.next_key(), jnp.full((2,), 0.5)
+        )
+
+        exploration = int(result.info.tempered_target_evaluations) + int(
+            result.info.parismc_target_evaluations
+        )
+        self.assertLess(int(result.info.finalizer_target_evaluations), exploration)
+
     def test_workflow_accepts_original_single_merge_strategy(self):
         config = replace(
             _small_config(),

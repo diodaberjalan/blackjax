@@ -247,6 +247,10 @@ trd_config = blackjax.parismc.TRDConfig(
         component_weight_exponent=1.0,
         local_covariance_inflation=1.0,
         local_covariance_jitter=1e-6,
+        importance_sample_fraction=0.10,
+        mcmc_chain_fraction=0.05,
+        max_mcmc_chains=2_000,
+        evaluation_batch_size=4_096,
     ),
 )
 trd = blackjax.parismc.trd(logdensity, ndim=ndim, config=trd_config)
@@ -790,7 +794,10 @@ processes. A configurable persistent-low-ESS rule then hands
 the raw ParisMC state to the relaxed defensive finalizer. In the recorded run
 this rule fired at iteration 340; that observed iteration is not hard-coded.
 The benchmark enabled bounded reseeding, although the low-ESS finalizer handoff
-occurred first in the recorded Complex-20D run.
+occurred first in the recorded Complex-20D run. The finalizer uses the recorded
+10% importance-draw and 5% chain fractions, caps chains at 2,000, and evaluates
+the proposal in batches so the point-by-component calculation stays bounded in
+GPU memory.
 
 For this target, keep the dimension-scaled original configuration intact. This
 makes the comparison show the public original workflow rather than a
@@ -876,7 +883,7 @@ cache files.
 ```{code-cell}
 RUN_COMPLEX20 = True
 COMPLEX20_ORIGINAL_CACHE = Path("parismc_original_complex20_v1.npz")
-COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v4.npz")
+COMPLEX20_TRD_CACHE = Path("parismc_trd_complex20_benchmark_v5.npz")
 
 if RUN_COMPLEX20:
     complex20_progress_bars = {}
