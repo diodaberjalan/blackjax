@@ -113,6 +113,20 @@ config = replace(
 )
 ```
 
+The main user-facing controls are:
+
+| Goal | Parameter |
+|---|---|
+| Limit ParisMC exploration | `max_iterations` |
+| Increase tempered mode coverage | `tempered.num_particles` |
+| Improve tempered movement on correlated targets | `tempered.num_mcmc_steps` |
+| Add parallel region proposals | `n_seed` |
+| Reduce finalizer device memory | `finalizer.evaluation_batch_size` |
+
+Keep the defaults unless diagnostics indicate a coverage, movement, or memory
+problem. Reducing `max_iterations` preserves the standard tempered discovery
+stage when a smaller evaluation budget is required.
+
 ### Evaluation budget
 
 The standard finalizer resolves its size from the complete exploration cost:
